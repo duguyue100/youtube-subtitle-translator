@@ -108,7 +108,7 @@
   `;
 
   function getVideoId() {
-    if (location.pathname !== '/watch') return null;
+    if (!location.pathname.startsWith('/watch')) return null;
     const v = new URLSearchParams(location.search).get('v');
     return /^[A-Za-z0-9_-]{11}$/.test(v || '') ? v : null;
   }
@@ -294,7 +294,13 @@
       if (!results.has(videoId)) results.set(videoId, new Map());
       results.get(videoId).set(target, { lines: cachedRes.lines });
       changed = true;
-      if (statusText === '') setStatus(`Loaded cached translation — saved ${timeAgo(cachedRes.savedAt)}`);
+      if (statusText === '') {
+        if (cachedRes.reviewed === false) {
+          setStatus(`Loaded cached draft — the quality review was interrupted. Saved ${timeAgo(cachedRes.savedAt)}. Re-translate to finish it.`);
+        } else {
+          setStatus(`Loaded cached translation — saved ${timeAgo(cachedRes.savedAt)}`);
+        }
+      }
     }
     if (changed) {
       lastCueKey = '';
@@ -302,6 +308,34 @@
       syncControls();
       updateOverlay();
     }
+  }
+
+  // If another tab finishes (or revises) a translation for this video, pick it up here.
+  function onStorageChanged(changes, area) {
+    if (area !== 'local') return;
+    const videoId = getVideoId();
+    if (!videoId || running) return;
+    const target = $('yst-target').value;
+    const resChange = changes[resKey(videoId, target)];
+    const trChange = changes[trKey(videoId)];
+    if (!resChange && !trChange) return;
+    const tr = transcripts.get(videoId);
+    const newRes = resChange && resChange.newValue;
+    if (newRes && Array.isArray(newRes.lines) && tr && newRes.lines.length === tr.segments.length) {
+      if (!results.has(videoId)) results.set(videoId, new Map());
+      results.get(videoId).set(target, { lines: newRes.lines });
+      lastCueKey = '';
+      lastNativeOffKey = '';
+      syncControls();
+      if (newRes.reviewed === false) {
+        setStatus(`Cached draft updated — quality review is not finished yet. Saved ${timeAgo(newRes.savedAt)}.`);
+      } else {
+        setStatus(`Loaded cached translation — saved ${timeAgo(newRes.savedAt)}`);
+      }
+      updateOverlay();
+      return;
+    }
+    restoreCached(videoId, target);
   }
 
   function applyOverlayScale() {
@@ -378,7 +412,7 @@
     if (token !== runToken) throw new Error('cancelled');
     if (!res.ok) throw new Error(res.error || 'Could not fetch transcript.');
     transcripts.set(videoId, res);
-    saveCached(trKey(videoId), {
+    await saveCached(trKey(videoId), {
       title: res.title,
       sourceLang: res.sourceLang,
       segments: res.segments,
@@ -573,6 +607,12 @@
       }
       updateStage(stageKey, { state: 'done', detail: `${segments.length} lines` });
 
+      // Checkpoint the translation before the review pass, so leaving the page during
+      // review still leaves a usable cached result.
+      if (!isRevision) {
+        await saveCached(resKey(videoId, target), { lines: out.slice(), savedAt: Date.now(), reviewed: false });
+      }
+
       let reviewError = null;
       if (!isRevision) {
         try {
@@ -610,7 +650,7 @@
       if (token !== runToken) return;
       if (!results.has(videoId)) results.set(videoId, new Map());
       results.get(videoId).set(target, { lines: out });
-      saveCached(resKey(videoId, target), { lines: out, savedAt: Date.now() });
+      await saveCached(resKey(videoId, target), { lines: out.slice(), savedAt: Date.now(), reviewed: !reviewError });
       overlayVisible = true;
       lastCueKey = '';
       lastNativeOffKey = '';
@@ -795,6 +835,18 @@
     }
     applyOverlayScale();
     chrome.runtime.onMessage.addListener(onProgressMessage);
+    chrome.storage.onChanged.addListener(onStorageChanged);
+    window.addEventListener('yt-navigate-finish', onNavigate);
+    window.addEventListener('yt-page-data-updated', onNavigate);
+    window.addEventListener('pageshow', () => {
+      const id = getVideoId();
+      if (id) restoreCached(id, $('yst-target').value);
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'visible') return;
+      const id = getVideoId();
+      if (id) restoreCached(id, $('yst-target').value);
+    });
     wireEvents();
     onNavigate();
     setInterval(updateOverlay, 200);

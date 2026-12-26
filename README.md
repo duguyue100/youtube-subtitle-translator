@@ -21,7 +21,7 @@ No build step, no dependencies.
    - **Translate subtitles** — shows `model thinking…` and `writing 37/212 lines` as the response streams in (plus `chunk 1/2` on long videos)
    - **Review translation for quality** — streams line progress for the review pass
 5. The translated subtitles are overlaid on the video, synced to playback.
-6. Transcript and translation are cached in `chrome.storage.local` (keyed by video ID and target language). Reloading the page or coming back to the video restores the transcript and translation immediately with "Loaded cached translation — saved …"; no API call is made unless you ask for a new translation. A revision with instructions also updates the cached copy.
+6. Transcript and translation are cached in `chrome.storage.local` (keyed by video ID and target language). Reloading the page or coming back to the video restores the transcript and translation immediately with "Loaded cached translation — saved …"; no API call is made unless you ask for a new translation. A revision with instructions also updates the cached copy. If you leave while the review pass is still running, the translated draft is cached and restored with a notice; if the review finishes in another open tab, this page updates to the reviewed version automatically.
 7. If something is not to your taste, type instructions in **Not happy? Add instructions and re-translate** (for example "use a casual tone, keep brand names in English") and click **Apply instructions & re-translate**.
 8. Use **Hide subtitles / Show subtitles** to toggle the overlay. Each target language has its own cached result.
 
