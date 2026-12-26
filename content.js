@@ -130,8 +130,9 @@
           <span id="yst-key-note" class="yst-muted yst-small"></span>
         </label>
         <label>Model
-          <input id="yst-model" list="yst-model-list" autocomplete="off" spellcheck="false">
-          <datalist id="yst-model-list">${MODEL_HINTS.map((m) => `<option value="${m}"></option>`).join('')}</datalist>
+          <select id="yst-model">
+            ${MODEL_HINTS.map((m) => `<option value="${m}">${m}</option>`).join('')}
+          </select>
         </label>
         <label>Translate into
           <select id="yst-target">
@@ -748,7 +749,7 @@
       persistSettings();
       updateKeyNote();
     });
-    $('yst-model').addEventListener('input', persistSettings);
+    $('yst-model').addEventListener('change', persistSettings);
     $('yst-size').addEventListener('input', () => {
       persistSettings();
       applyOverlayScale();
@@ -786,7 +787,8 @@
       // First run / storage unavailable: defaults are fine.
     }
     $('yst-key').value = saved.apiKey || '';
-    $('yst-model').value = saved.model || DEFAULT_MODEL;
+    const wantModel = saved.model || DEFAULT_MODEL;
+    $('yst-model').value = MODEL_HINTS.includes(wantModel) ? wantModel : DEFAULT_MODEL;
     if (saved.target && TARGETS[saved.target]) $('yst-target').value = saved.target;
     if (Number.isFinite(Number(saved.size)) && saved.size >= 80 && saved.size <= 250) {
       $('yst-size').value = String(saved.size);
