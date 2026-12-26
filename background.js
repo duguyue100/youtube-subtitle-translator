@@ -242,8 +242,8 @@ async function chat(msg, tabId) {
   if (!model) return { ok: false, error: 'Enter a model ID first.' };
   if (!Array.isArray(msg.messages) || !msg.messages.length) return { ok: false, error: 'No messages to send.' };
 
-  // Most recent OpenCode Go models accept >=128k output tokens; 64k leaves room for
-  // reasoning models that think before answering, which the default model does.
+  // OpenCode Go models accept at least 64k output tokens (Hy4.1 flash is capped at
+  // 65536; 64k leaves room for reasoning models that think before answering).
   const body = JSON.stringify({
     model,
     messages: msg.messages,

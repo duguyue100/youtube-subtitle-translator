@@ -18,6 +18,8 @@
   const DEFAULT_MODEL = 'deepseek-v4.1-flash';
   const MODEL_HINTS = [
     'deepseek-v4.1-flash',
+    'hy4-flash',
+    'muse-ember-1.1',
     'deepseek-v4-pro',
     'glm-5.3',
     'glm-5.4',
@@ -27,7 +29,6 @@
     'gpt-5.6-luna',
     'gemini-4-argon',
     'claude-haiku-5-5',
-    'deepseek-v4.1-flash-fast',
     'glm-5.3-fast'
   ];
 
