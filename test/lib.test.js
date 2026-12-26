@@ -1,0 +1,190 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const YST = require('../lib.js');
+
+test('timestamps parse and format', () => {
+  assert.equal(YST.parseTimestamp('0:00'), 0);
+  assert.equal(YST.parseTimestamp('1:07'), 67);
+  assert.equal(YST.parseTimestamp('1:02:03'), 3723);
+  assert.equal(YST.parseTimestamp('bad'), null);
+  assert.equal(YST.parseTimestamp(undefined), null);
+  assert.equal(YST.formatTime(67), '1:07');
+  assert.equal(YST.formatTime(3723), '1:02:03');
+});
+
+test('get_panel params encode the video id protobuf', () => {
+  const videoId = 'Zq4nJ3eSYkI';
+  const b64 = YST.encodePanelParams(videoId);
+  const bytes = Buffer.from(b64, 'base64');
+  assert.deepEqual([...bytes.subarray(0, 5)], [0xaa, 0x09, 0x0f, 0x0a, 0x0b]);
+  assert.equal(bytes.subarray(5, 16).toString(), videoId);
+  assert.deepEqual([...bytes.subarray(16)], [0x18, 0x01]);
+});
+
+test('extractWatchInfo reads client config, title and original caption language', () => {
+  const player = {
+    playabilityStatus: { status: 'OK' },
+    videoDetails: { videoId: 'Zq4nJ3eSYkI', title: 'A "quoted" 🎄 title' },
+    captions: {
+      playerCaptionsTracklistRenderer: {
+        defaultAudioTrackIndex: 0,
+        audioTracks: [{ defaultCaptionTrackIndex: 0, captionTrackIndices: [3, 0, 1, 2] }],
+        captionTracks: [
+          { languageCode: 'en', kind: 'asr' },
+          { languageCode: 'id', kind: 'asr' },
+          { languageCode: 'ja', kind: 'asr' },
+          { languageCode: 'ko', kind: 'asr' }
+        ]
+      }
+    }
+  };
+  const html = `
+    <script>var ytcfg = {"INNERTUBE_CLIENT_VERSION":"2.20261222.00.00","VISITOR_DATA":"CgtY","HL":"en","GL":"CH"};</script>
+    <script>var ytInitialPlayerResponse = ${JSON.stringify(player)};</script>
+  `;
+  const info = YST.extractWatchInfo(html);
+  assert.equal(info.clientVersion, '2.20261222.00.00');
+  assert.equal(info.visitorData, 'CgtY');
+  assert.equal(info.hl, 'en');
+  assert.equal(info.gl, 'CH');
+  assert.equal(info.title, 'A "quoted" 🎄 title');
+  assert.equal(info.sourceLang, 'ko');
+  assert.equal(info.playability, 'OK');
+
+  const body = YST.buildPanelRequestBody(info, 'Zq4nJ3eSYkI', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/143.0.0.0 Safari/537.36');
+  assert.equal(body.panelId, 'PAmodern_transcript_view');
+  assert.equal(body.context.client.platform, 'DESKTOP');
+  assert.equal(body.context.client.osName, 'Macintosh');
+  assert.equal(body.context.client.visitorData, 'CgtY');
+  assert.equal(body.context.client.clientVersion, '2.20261222.00.00');
+});
+
+test('parsePanelSegments walks the nested timeline response', () => {
+  const json = {
+    content: {
+      engagementPanelSectionListRenderer: {
+        content: {
+          sectionListRenderer: {
+            contents: [
+              {
+                itemSectionRenderer: {
+                  contents: [
+                    {
+                      timelineItemViewModel: {
+                        contentItems: [
+                          { transcriptSegmentViewModel: { timestamp: '0:00', simpleText: '  first   line  ' } },
+                          { transcriptSegmentViewModel: { timestamp: '0:07', simpleText: 'second\nline' } },
+                          { transcriptSegmentViewModel: { timestamp: 'nope', simpleText: 'skipped' } },
+                          { transcriptSegmentViewModel: { timestamp: '1:02:03', simpleText: '   ' } },
+                          { transcriptSegmentViewModel: { timestamp: '1:05', simpleText: 'third' } }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  };
+  const segments = YST.parsePanelSegments(json);
+  assert.deepEqual(segments, [
+    { i: 0, start: 0, t: '0:00', text: 'first line' },
+    { i: 1, start: 7, t: '0:07', text: 'second line' },
+    { i: 2, start: 65, t: '1:05', text: 'third' }
+  ]);
+});
+
+test('chunkSegments keeps order and respects the budget', () => {
+  const segs = Array.from({ length: 5 }, (_, i) => ({ i, text: 'x'.repeat(40) }));
+  const chunks = YST.chunkSegments(segs, 150);
+  assert.deepEqual(chunks.map((c) => c.map((s) => s.i)), [[0, 1, 2], [3, 4]]);
+  assert.deepEqual(YST.chunkSegments([], 150), []);
+  const big = [{ i: 0, text: 'x'.repeat(500) }, { i: 1, text: 'y' }];
+  assert.deepEqual(YST.chunkSegments(big, 100).map((c) => c.map((s) => s.i)), [[0], [1]]);
+});
+
+test('parseTranslation accepts plain, fenced and wrapped output and reports gaps', () => {
+  const ids = [10, 11, 12];
+  const fenced = '```json\n[{"i":10,"text":"a"},{"i":"11","text":"b\\n c"}]\n```';
+  const res = YST.parseTranslation(fenced, ids);
+  assert.equal(res.byId.get(10), 'a');
+  assert.equal(res.byId.get(11), 'b c');
+  assert.deepEqual(res.missing, [12]);
+
+  const wrapped = 'Here you go:\n[{"i":10,"text":"a"},{"i":11,"text":"b"},{"i":12,"text":"c"},{"i":99,"text":"drop"}]\nDone.';
+  const res2 = YST.parseTranslation(wrapped, ids);
+  assert.deepEqual(res2.missing, []);
+  assert.equal(res2.byId.size, 3);
+  assert.equal(res2.byId.has(99), false);
+
+  assert.throws(() => YST.parseTranslation('not json at all', ids), /JSON array/);
+  assert.throws(() => YST.parseTranslation('{"i":10,"text":"a"}', ids), /not a JSON array/);
+});
+
+test('prompt builders include the right context and instructions', () => {
+  const items = [{ i: 0, t: '0:00', text: '안녕하세요' }];
+  const translate = YST.buildTranslateMessages({
+    title: 'Test video',
+    sourceLang: 'Korean',
+    targetName: 'English',
+    items,
+    prev: [{ i: 9, t: '0:00', src: 'before', tr: 'earlier' }],
+    next: [{ i: 1, t: '0:02', src: 'after' }]
+  });
+  assert.equal(translate.length, 2);
+  assert.equal(translate[0].role, 'system');
+  assert.match(translate[0].content, /from Korean into English/);
+  assert.match(translate[1].content, /Test video/);
+  assert.match(translate[1].content, /Previous context/);
+  assert.match(translate[1].content, /Next context/);
+  assert.ok(translate[1].content.includes(JSON.stringify(items)));
+
+  const review = YST.buildReviewMessages({
+    title: 'Test video',
+    sourceLang: 'Korean',
+    targetName: 'English',
+    items: [{ i: 0, t: '0:00', src: '안녕하세요', draft: 'Hi' }]
+  });
+  assert.match(review[0].content, /quality control/);
+  assert.match(review[1].content, /"src":"안녕하세요","draft":"Hi"/);
+  assert.doesNotMatch(review[1].content, /Previous context/);
+
+  const revision = YST.buildRevisionMessages({
+    title: 'Test video',
+    sourceLang: 'Korean',
+    targetName: 'Simplified Chinese',
+    items: [{ i: 0, t: '0:00', src: '안녕하세요', current: '你好' }],
+    instructions: 'Use a casual tone and keep brand names in English'
+  });
+  assert.match(revision[0].content, /Use a casual tone and keep brand names in English/);
+  assert.match(revision[1].content, /"current":"你好"/);
+});
+
+test('cue timing and lookup', () => {
+  assert.equal(YST.cueEnd(0, 14, 'x'.repeat(50), 100), 7);
+  assert.equal(YST.cueEnd(0, 5, 'x'.repeat(50), 100), 5);
+  assert.equal(YST.cueEnd(10, NaN, 'x', 100), 13);
+  assert.equal(YST.cueEnd(95, NaN, 'x'.repeat(500), 100), 100);
+  const segs = [{ start: 0 }, { start: 5 }, { start: 10 }];
+  assert.equal(YST.findCueIndex(segs, -1), -1);
+  assert.equal(YST.findCueIndex(segs, 0), 0);
+  assert.equal(YST.findCueIndex(segs, 7), 1);
+  assert.equal(YST.findCueIndex(segs, 10), 2);
+  assert.equal(YST.findCueIndex(segs, 1000), 2);
+});
+
+test('countJsonItems counts entries in partial streamed output', () => {
+  assert.equal(YST.countJsonItems(''), 0);
+  assert.equal(YST.countJsonItems('[{"i":0,"text":"a"'), 1);
+  assert.equal(YST.countJsonItems('[\n{"i": 0, "text": "a"},\n{"i": 12, "text": "b"},'), 2);
+  assert.equal(YST.countJsonItems('{"i": -1} "i": "not a number"'), 1);
+});
+
+test('languageName', () => {
+  assert.equal(YST.languageName('ko'), 'Korean');
+  assert.equal(YST.languageName(''), 'the source language');
+  assert.match(YST.languageName('zh-Hans'), /Chinese/);
+});

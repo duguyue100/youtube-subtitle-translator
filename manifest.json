@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "YT Subtitle Translator",
+  "version": "0.1.0",
+  "description": "Translate YouTube subtitles into English or Simplified Chinese with an OpenCode LLM, in translate + review passes.",
+  "permissions": ["storage", "unlimitedStorage"],
+  "host_permissions": [
+    "https://www.youtube.com/*",
+    "https://opencode.ai/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://www.youtube.com/*"],
+      "js": ["lib.js", "content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
