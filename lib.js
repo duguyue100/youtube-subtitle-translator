@@ -30,8 +30,8 @@
 
   // YouTube's modern transcript panel (youtubei/v1/get_panel) only needs the video id,
   // encoded as a small protobuf message.
-  function encodePanelParams(videoId) {
-    const bytes = [0xaa, 0x09, 0x0f, 0x0a, 0x0b, ...new TextEncoder().encode(videoId), 0x18, 0x01];
+  function encodePanelParams(videoId, tail = 4) {
+    const bytes = [0xaa, 0x09, 0x0f, 0x0a, 0x0b, ...new TextEncoder().encode(videoId), 0x18, tail];
     let bin = '';
     for (const b of bytes) bin += String.fromCharCode(b);
     return btoa(bin);
@@ -59,12 +59,50 @@
     };
   }
 
-  function buildPanelRequestBody(info, videoId, userAgent) {
+  function buildPanelRequestBody(info, videoId, userAgent, client) {
     return {
-      context: buildClientContext(info, userAgent),
+      context: { client: client || buildClientContext(info, userAgent).client },
       panelId: 'PAmodern_transcript_view',
       params: encodePanelParams(videoId)
     };
+  }
+
+  // The get_panel response embeds the transcript panel's language menu, where each
+  // available source track (manual/ASR/other languages) has a continuation token.
+  function parseTranscriptLanguages(json) {
+    const out = [];
+    let settings = null;
+    (function find(o) {
+      if (settings || !o || typeof o !== 'object') return;
+      if (Array.isArray(o)) {
+        for (const v of o) find(v);
+        return;
+      }
+      if (o.transcriptSettingsViewModel) {
+        settings = o.transcriptSettingsViewModel;
+        return;
+      }
+      for (const k of Object.keys(o)) find(o[k]);
+    })(json);
+    if (!settings || !Array.isArray(settings.settingsItems)) return out;
+    const seen = new Set();
+    (function walk(o) {
+      if (!o || typeof o !== 'object') return;
+      if (Array.isArray(o)) {
+        for (const v of o) walk(v);
+        return;
+      }
+      const lm = o.listItemViewModel;
+      if (lm && lm.title && typeof lm.title.content === 'string' && lm.title.content !== 'Language' && lm.rendererContext) {
+        const m = JSON.stringify(lm.rendererContext).match(/"continuation":"([^"]+)"/);
+        if (m && !seen.has(lm.title.content)) {
+          seen.add(lm.title.content);
+          out.push({ title: lm.title.content, continuation: m[1] });
+        }
+      }
+      for (const k of Object.keys(o)) walk(o[k]);
+    })(settings);
+    return out;
   }
 
   function parsePanelSegments(json) {
@@ -102,6 +140,8 @@
       gl: pick(/"GL":"([^"]+)"/) || 'US',
       title: '',
       sourceLang: '',
+      defaultTrackTitle: '',
+      tracks: [],
       playability: pick(/"playabilityStatus":\{"status":"([^"]+)"/)
     };
     const vd = html.indexOf('"videoDetails":');
@@ -123,6 +163,19 @@
         const tracks = (tr && tr.captionTracks) || [];
         const audio = tr && tr.audioTracks && tr.audioTracks[tr.defaultAudioTrackIndex || 0];
         const idx = (audio && audio.captionTrackIndices && audio.captionTrackIndices[audio.defaultCaptionTrackIndex || 0]) || 0;
+        const titleOf = (t, k) => {
+          if (t.name && typeof t.name.simpleText === 'string') return t.name.simpleText;
+          if (t.name && Array.isArray(t.name.runs)) return t.name.runs.map((r) => r.text || '').join('');
+          return t.languageCode || `Track ${k + 1}`;
+        };
+        info.tracks = tracks.map((t, k) => ({
+          title: titleOf(t, k),
+          languageCode: t.languageCode || '',
+          kind: t.kind || '',
+          vssId: t.vssId || '',
+          isDefault: k === idx
+        }));
+        info.defaultTrackTitle = tracks[idx] ? titleOf(tracks[idx], idx) : '';
         info.sourceLang = (tracks[idx] && tracks[idx].languageCode) || (tracks[0] && tracks[0].languageCode) || '';
         if (!info.title && p.videoDetails && p.videoDetails.title) info.title = p.videoDetails.title;
       }
@@ -273,6 +326,218 @@
     ];
   }
 
+  // Sentence ranges [start, end) in a text, tolerating CJK punctuation, missing
+  // spaces after a period, ellipses, quotes, and decimal numbers.
+  function splitSentenceRanges(text) {
+    const s = String(text || '');
+    const ranges = [];
+    let start = 0;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (!'.!?。！？…'.includes(ch)) continue;
+      if (ch === '.') {
+        if (s[i + 1] === '.') continue; // wait for the last dot of an ellipsis
+        if (/\d/.test(s[i - 1] || '') && /\d/.test(s[i + 1] || '')) continue; // decimal
+      }
+      let j = i + 1;
+      while (j < s.length && '.!?。！？…'.includes(s[j])) j++;
+      while (j < s.length && '"\'”’)]'.includes(s[j])) j++;
+      const next = s[j];
+      if (j >= s.length || /\s/.test(next) || !/[A-Za-z0-9]/.test(next)) {
+        let a = start;
+        while (a < j && /\s/.test(s[a])) a++;
+        if (a < j) ranges.push({ start: a, end: j });
+        start = j;
+        while (start < s.length && /\s/.test(s[start])) start++;
+        i = start - 1;
+      }
+    }
+    let a = start;
+    while (a < s.length && /\s/.test(s[a])) a++;
+    if (a < s.length) ranges.push({ start: a, end: s.length });
+    return ranges;
+  }
+
+  function splitSentences(text) {
+    const s = String(text || '');
+    return splitSentenceRanges(s).map((r) => s.slice(r.start, r.end).trim());
+  }
+
+  function isCjkHeavy(text) {
+    const s = String(text || '');
+    const cjk = (s.match(/[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/g) || []).length;
+    const solid = s.replace(/\s+/g, '').length;
+    return solid > 0 && cjk >= solid * 0.3;
+  }
+
+  // Estimated spoken duration of a transcript segment (speech rate + small pause).
+  function speechDuration(text, sourceLang) {
+    const solid = String(text || '').replace(/\s+/g, '').length;
+    const lang = String(sourceLang || '').toLowerCase();
+    const cjk = /^(zh|ja|ko)/.test(lang) || isCjkHeavy(text);
+    const rate = cjk ? 5.6 : 13.5;
+    return clamp(solid / rate + 0.5, 1.5, 30);
+  }
+
+  function needsSpaceBetween(a, b) {
+    const noSpace = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/; // Han + Kana (Korean uses spaces)
+    if (!a || !b) return false;
+    const x = a[a.length - 1];
+    const y = b[0];
+    return !(noSpace.test(x) || noSpace.test(y));
+  }
+
+  // Turn YouTube's ~8s transcript blocks into complete-sentence cues with estimated
+  // start/end times. Sentences continued across blocks are merged into one cue.
+  function buildSentenceCues(segments, sourceLang) {
+    const spans = [];
+    let combined = '';
+    for (let k = 0; k < segments.length; k++) {
+      const seg = segments[k];
+      const text = String(seg.text || '').replace(/\s+/g, ' ').trim();
+      if (!text) continue;
+      if (combined && needsSpaceBetween(combined, text)) combined += ' ';
+      const startChar = combined.length;
+      combined += text;
+      const endChar = combined.length;
+      const next = segments[k + 1];
+      const nextStart = next && next.start > seg.start ? next.start : NaN;
+      let timeEnd = seg.start + speechDuration(text, sourceLang);
+      if (Number.isFinite(nextStart)) timeEnd = Math.min(timeEnd, nextStart);
+      spans.push({
+        startChar,
+        endChar,
+        timeStart: seg.start,
+        timeEnd: Math.max(timeEnd, seg.start + 0.5)
+      });
+    }
+    if (!spans.length) return [];
+
+    const timeAt = (pos, preferEnd) => {
+      if (!preferEnd) {
+        for (const sp of spans) {
+          if (pos < sp.endChar) {
+            const off = Math.max(pos, sp.startChar) - sp.startChar;
+            return sp.timeStart + ((sp.timeEnd - sp.timeStart) * off) / (sp.endChar - sp.startChar);
+          }
+        }
+      } else {
+        for (let i = spans.length - 1; i >= 0; i--) {
+          const sp = spans[i];
+          if (pos > sp.startChar) {
+            const off = Math.min(pos, sp.endChar) - sp.startChar;
+            return sp.timeStart + ((sp.timeEnd - sp.timeStart) * off) / (sp.endChar - sp.startChar);
+          }
+        }
+      }
+      return preferEnd ? spans[spans.length - 1].timeEnd : spans[0].timeStart;
+    };
+
+    const ranges = splitSentenceRanges(combined);
+    const maxDur = 9.5;
+    const raw = [];
+    const cues = [];
+    const splitRange = (r, depth = 0) => {
+      const text = combined.slice(r.start, r.end).trim();
+      if (!text) return [];
+      const start = timeAt(r.start, false);
+      const end = timeAt(r.end, true);
+      const dur = Math.max(0.1, end - start);
+      const len = r.end - r.start;
+      const maxChars = isCjkHeavy(text) ? 80 : 120;
+      if (depth > 40 || len < 6 || (dur <= maxDur && len <= maxChars)) return [r];
+      let target;
+      if (dur > maxDur) {
+        const threshold = start + maxDur * 0.95;
+        let lo = r.start + 1;
+        let hi = r.end - 1;
+        let best = hi;
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1;
+          if (timeAt(mid, true) >= threshold) {
+            best = mid;
+            hi = mid - 1;
+          } else {
+            lo = mid + 1;
+          }
+        }
+        target = best;
+      } else {
+        target = Math.round((r.start + r.end) / 2);
+      }
+      const minP = r.start + 1;
+      const maxP = r.end - 1;
+      target = clamp(target, minP, maxP);
+      const win = Math.max(6, Math.min(30, Math.round(len * 0.25)));
+      const lo = Math.max(minP, target - win);
+      const hi = Math.min(maxP, target + win);
+      const isPunctAt = (p) => ',;:，、；：.!?。！？…'.includes(combined[p - 1]);
+      const isSpaceAt = (p) => /\s/.test(combined[p - 1] || '') || /\s/.test(combined[p] || '');
+      let splitAt = -1;
+      for (let d = 0; d <= win && splitAt < 0; d++) {
+        for (const p of [target - d, target + d]) {
+          if (p >= lo && p <= hi && isPunctAt(p)) {
+            splitAt = p;
+            break;
+          }
+        }
+      }
+      for (let d = 0; d <= win && splitAt < 0; d++) {
+        for (const p of [target - d, target + d]) {
+          if (p >= lo && p <= hi && isSpaceAt(p)) {
+            splitAt = p;
+            break;
+          }
+        }
+      }
+      if (splitAt < 0) {
+        for (let d = win + 1; d < len && splitAt < 0; d++) {
+          for (const p of [target - d, target + d]) {
+            if (p >= minP && p <= maxP && isSpaceAt(p)) {
+              splitAt = p;
+              break;
+            }
+          }
+        }
+      }
+      if (splitAt < 0 && isCjkHeavy(text)) splitAt = target;
+      if (splitAt <= r.start || splitAt >= r.end) return [r];
+      return [
+        ...splitRange({ start: r.start, end: splitAt }, depth + 1),
+        ...splitRange({ start: splitAt, end: r.end }, depth + 1)
+      ];
+    };
+    for (const r of ranges) raw.push(...splitRange(r));
+
+    for (const r of raw) {
+      let text = combined.slice(r.start, r.end).trim();
+      if (!text) continue;
+      let start = timeAt(r.start, false);
+      let end = timeAt(r.end, true);
+      if (cues.length && start < cues[cues.length - 1].start) start = cues[cues.length - 1].start;
+      end = Math.max(end + 0.3, start + 0.8);
+      cues.push({ i: cues.length, start, end, t: formatTime(start), text });
+    }
+    for (let i = 0; i < cues.length - 1; i++) {
+      if (cues[i].end > cues[i + 1].start) cues[i].end = Math.max(cues[i].start + 0.2, cues[i + 1].start);
+    }
+    return cues;
+  }
+
+  // Progressive reveal helpers: English reveals whole words, Chinese reveals characters.
+  function revealTokens(text, target) {
+    const s = String(text || '');
+    if (target === 'zh-Hans') return Array.from(s);
+    return s.match(/\S+\s*/g) || [];
+  }
+
+  function revealPrefix(tokens, frac) {
+    if (!tokens.length) return '';
+    const f = clamp(Number.isFinite(frac) ? frac : 1, 0, 1);
+    const n = Math.max(1, Math.min(tokens.length, Math.ceil(tokens.length * f)));
+    return tokens.slice(0, n).join('').replace(/\s+$/, '');
+  }
+
   // get_panel only gives start times, so estimate how long a subtitle should stay up:
   // never past the next segment, but don't leave it hanging during long silences either.
   // Count entries started in a partially streamed JSON array, for progress display.
@@ -313,6 +578,7 @@
     encodePanelParams,
     buildPanelRequestBody,
     parsePanelSegments,
+    parseTranscriptLanguages,
     extractWatchInfo,
     languageName,
     chunkSegments,
@@ -321,6 +587,12 @@
     buildReviewMessages,
     buildRevisionMessages,
     countJsonItems,
+    splitSentenceRanges,
+    splitSentences,
+    speechDuration,
+    buildSentenceCues,
+    revealTokens,
+    revealPrefix,
     cueEnd,
     findCueIndex
   };

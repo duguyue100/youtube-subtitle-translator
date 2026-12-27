@@ -11,7 +11,9 @@
     buildRevisionMessages,
     parseTranslation,
     languageName,
-    cueEnd,
+    buildSentenceCues,
+    revealTokens,
+    revealPrefix,
     findCueIndex
   } = globalThis.YST;
 
@@ -36,8 +38,11 @@
     'ses_' +
     Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
 
-  const transcripts = new Map(); // videoId -> { title, sourceLang, segments }
-  const results = new Map(); // videoId -> Map(target -> { lines })
+  const transcripts = new Map(); // `${videoId}|${sourceId}` -> { title, sourceLang, sourceTitle, segments, cues }
+  const results = new Map(); // `${videoId}|${sourceId}|${target}` -> { lines }
+  const sourceByVideo = new Map(); // videoId -> 'auto' | source track title
+  const trackLists = new Map(); // videoId -> { tracks: [title], autoTitle }
+  const trackLoading = new Set();
   let currentVideoId = null;
   let runToken = 0;
   let running = false;
@@ -98,9 +103,10 @@
   `;
 
   const OVERLAY_CSS = `
-    :host { position: absolute; left: 0; right: 0; bottom: 11%; z-index: 60; display: flex; justify-content: center;
-      pointer-events: none; padding: 0 6%; font-family: "YouTube Noto", Roboto, Arial, sans-serif; }
-    #yst-overlay { max-width: 92%; text-align: center; color: #fff; font-size: calc(clamp(16px, 1.9vw, 30px) * var(--yst-scale, 1.3));
+    :host { position: absolute; left: 0; right: 0; bottom: 11%; z-index: 60; pointer-events: none; }
+    #yst-wrap { display: flex; justify-content: flex-start; padding: 0 6%; box-sizing: border-box;
+      font-family: "YouTube Noto", Roboto, Arial, sans-serif; }
+    #yst-overlay { max-width: 88%; text-align: left; color: #fff; font-size: calc(clamp(16px, 1.9vw, 30px) * var(--yst-scale, 1.3));
       line-height: 1.32; font-weight: 600; white-space: pre-wrap; background: rgba(8,8,8,.62);
       padding: 4px 12px 6px; border-radius: 6px;
       text-shadow: 0 1px 2px rgba(0,0,0,.9), 0 0 4px rgba(0,0,0,.9); }
@@ -111,6 +117,125 @@
     if (!location.pathname.startsWith('/watch')) return null;
     const v = new URLSearchParams(location.search).get('v');
     return /^[A-Za-z0-9_-]{11}$/.test(v || '') ? v : null;
+  }
+
+  function currentSourceId() {
+    if (!shadow) return 'auto';
+    const el = $('yst-source');
+    return (el && el.value) || 'auto';
+  }
+
+  function trMemKey(videoId, sourceId) {
+    return `${videoId}|${sourceId}`;
+  }
+
+  function resMemKey(videoId, sourceId, target) {
+    return `${videoId}|${sourceId}|${target}`;
+  }
+
+  // 'auto' keeps the old cache keys so existing default caches still load.
+  function trStoreKey(videoId, sourceId) {
+    return sourceId === 'auto' ? `tr:${videoId}` : `tr:${videoId}:${encodeURIComponent(sourceId)}`;
+  }
+
+  function resStoreKey(videoId, sourceId, target) {
+    return sourceId === 'auto' ? `res:${videoId}:${target}` : `res:${videoId}:${encodeURIComponent(sourceId)}:${target}`;
+  }
+
+  function sourceLabel(tr) {
+    return (tr && (tr.sourceTitle || languageName(tr.sourceLang))) || 'YouTube original';
+  }
+
+  let ctxSeq = 0;
+  // Ask page.js (MAIN world) for the page's YouTube client context.
+  function getPageClient() {
+    return new Promise((resolve) => {
+      const id = `ctx_${Date.now()}_${++ctxSeq}`;
+      let done = false;
+      let attempts = 0;
+      let retryTimer = null;
+      let hardTimer = null;
+      const finish = (val) => {
+        if (done) return;
+        done = true;
+        window.removeEventListener('message', onMsg);
+        clearTimeout(hardTimer);
+        clearTimeout(retryTimer);
+        resolve(val || null);
+      };
+      const ask = () => {
+        if (done) return;
+        try {
+          window.postMessage({ type: 'yst:get-context', id }, location.origin);
+        } catch {
+          finish(null);
+        }
+      };
+      const onMsg = (e) => {
+        if (e.source !== window || !e.data || e.data.type !== 'yst:context' || e.data.id !== id) return;
+        if (e.data.client) finish(e.data.client);
+        else if (++attempts < 8) retryTimer = setTimeout(ask, 200);
+        else finish(null);
+      };
+      hardTimer = setTimeout(() => finish(null), 2500);
+      window.addEventListener('message', onMsg);
+      ask();
+    });
+  }
+
+  function trackLabel(title, allTitles) {
+    if (allTitles.includes(`${title} (auto-generated)`)) return `${title} (manual)`;
+    return title;
+  }
+
+  function setSourceOptions(videoId, meta) {
+    const sel = $('yst-source');
+    if (!sel) return;
+    const current = sourceByVideo.get(videoId) || 'auto';
+    const titles = (meta && meta.tracks) || [];
+    const autoBase = meta && meta.autoTitle ? trackLabel(meta.autoTitle, titles) : '';
+    const opts = [{ value: 'auto', label: autoBase ? `Auto — ${autoBase}` : 'Auto (YouTube original)' }];
+    for (const t of titles) {
+      if (!opts.some((o) => o.value === t)) opts.push({ value: t, label: trackLabel(t, titles) });
+    }
+    if (current !== 'auto' && !opts.some((o) => o.value === current)) opts.push({ value: current, label: current });
+    sel.textContent = '';
+    for (const o of opts) {
+      const opt = document.createElement('option');
+      opt.value = o.value;
+      opt.textContent = o.label;
+      sel.appendChild(opt);
+    }
+    sel.value = current;
+  }
+
+  function applyTrackMeta(videoId, meta) {
+    if (!meta || !Array.isArray(meta.tracks) || !meta.tracks.length) return;
+    const next = { tracks: meta.tracks, autoTitle: meta.autoTitle || (trackLists.get(videoId) || {}).autoTitle || '' };
+    trackLists.set(videoId, next);
+    if (getVideoId() === videoId) setSourceOptions(videoId, next);
+  }
+
+  async function loadTrackList(videoId) {
+    if (!videoId || trackLists.has(videoId) || trackLoading.has(videoId)) return;
+    trackLoading.add(videoId);
+    try {
+      const client = await getPageClient();
+      if (getVideoId() !== videoId) return;
+      const res = await sendMessage({ type: 'yst:tracks', videoId, client });
+      if (res && res.ok) {
+        const meta = { tracks: Array.isArray(res.tracks) ? res.tracks : [], autoTitle: res.autoTitle || '' };
+        trackLists.set(videoId, meta);
+        if (getVideoId() === videoId) {
+          setSourceOptions(videoId, meta);
+          syncControls();
+        }
+      }
+    } catch {
+      // Track list is optional; Auto still works without the page context.
+    } finally {
+      trackLoading.delete(videoId);
+    }
   }
 
   function ensurePanel() {
@@ -138,6 +263,11 @@
           <select id="yst-target">
             <option value="en">English</option>
             <option value="zh-Hans">简体中文 (Simplified Chinese)</option>
+          </select>
+        </label>
+        <label>Source subtitles
+          <select id="yst-source">
+            <option value="auto">Auto (YouTube original)</option>
           </select>
         </label>
         <label>
@@ -234,14 +364,6 @@
   }
 
   // Cache lives in chrome.storage.local, so it survives reloads and browser restarts.
-  function trKey(videoId) {
-    return `tr:${videoId}`;
-  }
-
-  function resKey(videoId, target) {
-    return `res:${videoId}:${target}`;
-  }
-
   async function saveCached(key, value) {
     try {
       await chrome.storage.local.set({ [key]: value });
@@ -261,38 +383,54 @@
 
   let restoreSeq = 0;
 
-  async function restoreCached(videoId, target) {
+  async function restoreCached(videoId, sourceId, target) {
     if (!videoId) return;
     const ticket = ++restoreSeq;
     let items = {};
     try {
-      items = await chrome.storage.local.get([trKey(videoId), resKey(videoId, target)]);
+      items = await chrome.storage.local.get([trStoreKey(videoId, sourceId), resStoreKey(videoId, sourceId, target)]);
     } catch {
       return;
     }
-    if (ticket !== restoreSeq || getVideoId() !== videoId || running || $('yst-target').value !== target) return;
-    const cachedTr = items[trKey(videoId)];
-    const cachedRes = items[resKey(videoId, target)];
+    if (
+      ticket !== restoreSeq ||
+      getVideoId() !== videoId ||
+      running ||
+      currentSourceId() !== sourceId ||
+      $('yst-target').value !== target
+    ) {
+      return;
+    }
+    const memT = trMemKey(videoId, sourceId);
+    const memR = resMemKey(videoId, sourceId, target);
+    const cachedTr = items[trStoreKey(videoId, sourceId)];
+    const cachedRes = items[resStoreKey(videoId, sourceId, target)];
     let changed = false;
-    let count = transcripts.get(videoId)?.segments.length || 0;
-    if (cachedTr && Array.isArray(cachedTr.segments) && cachedTr.segments.length && !transcripts.has(videoId)) {
-      transcripts.set(videoId, {
+    let tr = transcripts.get(memT);
+    if (
+      !tr &&
+      cachedTr &&
+      Array.isArray(cachedTr.segments) &&
+      cachedTr.segments.length &&
+      Array.isArray(cachedTr.cues) &&
+      cachedTr.cues.length
+    ) {
+      tr = {
         title: cachedTr.title || '',
         sourceLang: cachedTr.sourceLang || '',
-        segments: cachedTr.segments
-      });
-      count = cachedTr.segments.length;
+        sourceTitle: cachedTr.sourceTitle || '',
+        segments: cachedTr.segments,
+        cues: cachedTr.cues
+      };
+      transcripts.set(memT, tr);
       changed = true;
+      if (Array.isArray(cachedTr.tracks) && cachedTr.tracks.length && !trackLists.has(videoId)) {
+        trackLists.set(videoId, { tracks: cachedTr.tracks, autoTitle: cachedTr.autoTitle || '' });
+        if (getVideoId() === videoId) setSourceOptions(videoId, trackLists.get(videoId));
+      }
     }
-    if (
-      cachedRes &&
-      Array.isArray(cachedRes.lines) &&
-      count &&
-      cachedRes.lines.length === count &&
-      !results.get(videoId)?.has(target)
-    ) {
-      if (!results.has(videoId)) results.set(videoId, new Map());
-      results.get(videoId).set(target, { lines: cachedRes.lines });
+    if (tr && cachedRes && Array.isArray(cachedRes.lines) && cachedRes.lines.length === tr.cues.length && !results.has(memR)) {
+      results.set(memR, { lines: cachedRes.lines });
       changed = true;
       if (statusText === '') {
         if (cachedRes.reviewed === false) {
@@ -315,15 +453,17 @@
     if (area !== 'local') return;
     const videoId = getVideoId();
     if (!videoId || running) return;
+    const sourceId = currentSourceId();
     const target = $('yst-target').value;
-    const resChange = changes[resKey(videoId, target)];
-    const trChange = changes[trKey(videoId)];
-    if (!resChange && !trChange) return;
-    const tr = transcripts.get(videoId);
+    const trChange = changes[trStoreKey(videoId, sourceId)];
+    const resChange = changes[resStoreKey(videoId, sourceId, target)];
+    if (!trChange && !resChange) return;
+    const memT = trMemKey(videoId, sourceId);
+    const memR = resMemKey(videoId, sourceId, target);
+    const tr = transcripts.get(memT);
     const newRes = resChange && resChange.newValue;
-    if (newRes && Array.isArray(newRes.lines) && tr && newRes.lines.length === tr.segments.length) {
-      if (!results.has(videoId)) results.set(videoId, new Map());
-      results.get(videoId).set(target, { lines: newRes.lines });
+    if (newRes && Array.isArray(newRes.lines) && tr && newRes.lines.length === tr.cues.length) {
+      results.set(memR, { lines: newRes.lines });
       lastCueKey = '';
       lastNativeOffKey = '';
       syncControls();
@@ -335,7 +475,7 @@
       updateOverlay();
       return;
     }
-    restoreCached(videoId, target);
+    restoreCached(videoId, sourceId, target);
   }
 
   function applyOverlayScale() {
@@ -367,11 +507,12 @@
   function syncControls() {
     if (!shadow) return;
     const videoId = getVideoId();
+    const sourceId = currentSourceId();
     const target = $('yst-target').value;
-    const result = videoId ? results.get(videoId)?.get(target) : null;
-    const tr = videoId ? transcripts.get(videoId) : null;
+    const result = videoId ? results.get(resMemKey(videoId, sourceId, target)) : null;
+    const tr = videoId ? transcripts.get(trMemKey(videoId, sourceId)) : null;
     $('yst-info').textContent = tr
-      ? `${tr.title ? tr.title + ' · ' : ''}Source: ${languageName(tr.sourceLang)} · ${tr.segments.length} lines`
+      ? `${tr.title ? tr.title + ' · ' : ''}Source: ${sourceLabel(tr)} · ${tr.cues.length} lines`
       : '';
     $('yst-translate').textContent = result ? 'Re-translate from scratch' : 'Translate subtitles';
     $('yst-revise').hidden = !result;
@@ -379,7 +520,7 @@
     $('yst-revise-btn').disabled = running || !$('yst-instructions').value.trim();
     $('yst-toggle').disabled = running;
     $('yst-toggle').textContent = overlayVisible ? 'Hide subtitles' : 'Show subtitles';
-    for (const id of ['yst-key', 'yst-model', 'yst-target', 'yst-instructions']) {
+    for (const id of ['yst-key', 'yst-model', 'yst-target', 'yst-source', 'yst-instructions']) {
       $(id).disabled = running;
     }
     updateKeyNote();
@@ -406,20 +547,36 @@
     return sendMessage(msg).finally(() => clearInterval(timer));
   }
 
-  async function getTranscript(videoId, token) {
-    if (transcripts.has(videoId)) return transcripts.get(videoId);
-    const res = await sendWithKeepAlive({ type: 'yst:captions', videoId });
+  async function getTranscript(videoId, sourceId, token) {
+    const memT = trMemKey(videoId, sourceId);
+    if (transcripts.has(memT)) return transcripts.get(memT);
+    const client = await getPageClient();
+    if (token !== runToken) throw new Error('cancelled');
+    const res = await sendWithKeepAlive({ type: 'yst:captions', videoId, source: sourceId, client });
     if (token !== runToken) throw new Error('cancelled');
     if (!res.ok) throw new Error(res.error || 'Could not fetch transcript.');
-    transcripts.set(videoId, res);
-    await saveCached(trKey(videoId), {
-      title: res.title,
-      sourceLang: res.sourceLang,
+    const cues = buildSentenceCues(res.segments, res.sourceLang);
+    const tr = {
+      title: res.title || '',
+      sourceLang: res.sourceLang || '',
+      sourceTitle: res.sourceTitle || '',
       segments: res.segments,
+      cues
+    };
+    transcripts.set(memT, tr);
+    applyTrackMeta(videoId, res);
+    await saveCached(trStoreKey(videoId, sourceId), {
+      title: tr.title,
+      sourceLang: tr.sourceLang,
+      sourceTitle: tr.sourceTitle,
+      segments: tr.segments,
+      cues: tr.cues,
+      tracks: Array.isArray(res.tracks) ? res.tracks : [],
+      autoTitle: res.autoTitle || '',
       savedAt: Date.now()
     });
     syncControls();
-    return res;
+    return tr;
   }
 
   let callSeq = 0;
@@ -536,7 +693,8 @@
       return;
     }
     const targetName = TARGETS[target].name;
-    const existing = results.get(videoId)?.get(target) || null;
+    const sourceId = currentSourceId();
+    const existing = results.get(resMemKey(videoId, sourceId, target)) || null;
     const isRevision = mode === 'revision' && !!existing;
 
     running = true;
@@ -551,18 +709,18 @@
     syncControls();
 
     try {
-      const hadTranscript = transcripts.has(videoId);
+      const hadTranscript = transcripts.has(trMemKey(videoId, sourceId));
       updateStage('transcript', {
         state: 'active',
         detail: hadTranscript ? 'using transcript loaded for this page' : 'contacting YouTube…'
       });
-      const tr = await getTranscript(videoId, token);
+      const tr = await getTranscript(videoId, sourceId, token);
       updateStage('transcript', {
         state: 'done',
-        detail: `${tr.segments.length} lines · ${languageName(tr.sourceLang)}${hadTranscript ? ' · cached' : ''}`
+        detail: `${tr.cues.length} lines · ${sourceLabel(tr)}${hadTranscript ? ' · cached' : ''}`
       });
 
-      const segments = tr.segments;
+      const segments = tr.cues;
       const sourceName = languageName(tr.sourceLang);
       const chunks = chunkSegments(segments, CHUNK_CHARS);
       const out = new Array(segments.length).fill('');
@@ -610,7 +768,7 @@
       // Checkpoint the translation before the review pass, so leaving the page during
       // review still leaves a usable cached result.
       if (!isRevision) {
-        await saveCached(resKey(videoId, target), { lines: out.slice(), savedAt: Date.now(), reviewed: false });
+        await saveCached(resStoreKey(videoId, sourceId, target), { lines: out.slice(), savedAt: Date.now(), reviewed: false });
       }
 
       let reviewError = null;
@@ -648,9 +806,8 @@
       }
 
       if (token !== runToken) return;
-      if (!results.has(videoId)) results.set(videoId, new Map());
-      results.get(videoId).set(target, { lines: out });
-      await saveCached(resKey(videoId, target), { lines: out.slice(), savedAt: Date.now(), reviewed: !reviewError });
+      results.set(resMemKey(videoId, sourceId, target), { lines: out });
+      await saveCached(resStoreKey(videoId, sourceId, target), { lines: out.slice(), savedAt: Date.now(), reviewed: !reviewError });
       overlayVisible = true;
       lastCueKey = '';
       lastNativeOffKey = '';
@@ -683,8 +840,10 @@
     if (!overlayHost || !overlayHost.isConnected) {
       overlayHost = document.createElement('div');
       overlayHost.id = 'yst-overlay-host';
+      // Inline host styles beat YouTube's page CSS (which overrides shadow :host padding/layout).
+      overlayHost.style.cssText = 'position:absolute;left:0;right:0;bottom:11%;z-index:60;pointer-events:none;';
       const root = overlayHost.attachShadow({ mode: 'open' });
-      root.innerHTML = `<style>${OVERLAY_CSS}</style><div id="yst-overlay" hidden><span id="yst-overlay-text"></span></div>`;
+      root.innerHTML = `<style>${OVERLAY_CSS}</style><div id="yst-wrap"><div id="yst-overlay" hidden><span id="yst-overlay-text"></span></div></div>`;
       overlayEl = root.getElementById('yst-overlay');
       overlayTextEl = root.getElementById('yst-overlay-text');
     }
@@ -693,8 +852,8 @@
     return overlayHost;
   }
 
-  function turnOffNativeCaptionsOnce(videoId, target) {
-    const key = `${videoId}|${target}`;
+  function turnOffNativeCaptionsOnce(videoId, sourceId, target) {
+    const key = `${videoId}|${sourceId}|${target}`;
     if (lastNativeOffKey === key) return;
     lastNativeOffKey = key;
     try {
@@ -710,9 +869,15 @@
   function updateOverlay() {
     if (!shadow) return;
     const videoId = getVideoId();
+    if (!videoId) {
+      if (overlayEl) overlayEl.hidden = true;
+      lastCueKey = '';
+      return;
+    }
+    const sourceId = currentSourceId();
     const target = $('yst-target').value;
-    const result = videoId ? results.get(videoId)?.get(target) : null;
-    if (!videoId || !result || !overlayVisible) {
+    const result = results.get(resMemKey(videoId, sourceId, target));
+    if (!result || !overlayVisible) {
       if (overlayEl) overlayEl.hidden = true;
       lastCueKey = '';
       return;
@@ -726,30 +891,39 @@
       return;
     }
     const video = player.querySelector('video.html5-main-video') || document.querySelector('video');
-    const tr = transcripts.get(videoId);
-    if (!video || !tr) {
+    const tr = transcripts.get(trMemKey(videoId, sourceId));
+    const cues = tr && tr.cues;
+    if (!video || !cues || !cues.length) {
       overlayEl.hidden = true;
       return;
     }
-    const segments = tr.segments;
     const t = video.currentTime;
-    const idx = findCueIndex(segments, t);
+    const idx = findCueIndex(cues, t);
     if (idx < 0) {
       overlayEl.hidden = true;
       lastCueKey = '';
       return;
     }
-    const nextStart = idx + 1 < segments.length ? segments[idx + 1].start : NaN;
-    const end = cueEnd(segments[idx].start, nextStart, result.lines[idx], video.duration);
-    if (!(t < end)) {
+    const cue = cues[idx];
+    if (!(t >= cue.start && t < cue.end)) {
       overlayEl.hidden = true;
       lastCueKey = '';
       return;
     }
-    turnOffNativeCaptionsOnce(videoId, target);
-    const key = `${idx}|${result.lines[idx]}`;
+    const full = result.lines[idx] || '';
+    if (!full) {
+      overlayEl.hidden = true;
+      lastCueKey = '';
+      return;
+    }
+    turnOffNativeCaptionsOnce(videoId, sourceId, target);
+    // Reveal the sentence progressively as it is spoken, keeping it in one block.
+    const tokens = revealTokens(full, target);
+    const frac = (t - cue.start) / Math.max(0.2, cue.end - cue.start);
+    const shown = revealPrefix(tokens, frac);
+    const key = `${idx}|${shown}`;
     if (key !== lastCueKey) {
-      overlayTextEl.textContent = result.lines[idx];
+      overlayTextEl.textContent = shown;
       lastCueKey = key;
     }
     overlayEl.hidden = false;
@@ -769,10 +943,16 @@
     setStatus('');
     clearStages();
     pendingCalls.clear();
-    syncControls();
     if (id) {
+      const sourceId = sourceByVideo.get(id) || 'auto';
+      setSourceOptions(id, trackLists.get(id) || { tracks: [], autoTitle: '' });
+      $('yst-source').value = sourceId;
+      syncControls();
       updateOverlay();
-      restoreCached(id, $('yst-target').value);
+      restoreCached(id, sourceId, $('yst-target').value);
+      if (!$('yst-panel').hidden) loadTrackList(id);
+    } else {
+      syncControls();
     }
   }
 
@@ -780,7 +960,11 @@
     $('yst-fab').addEventListener('click', () => {
       const panel = $('yst-panel');
       panel.hidden = !panel.hidden;
-      if (!panel.hidden) syncControls();
+      if (!panel.hidden) {
+        syncControls();
+        const id = getVideoId();
+        if (id) loadTrackList(id);
+      }
     });
     $('yst-close').addEventListener('click', () => {
       $('yst-panel').hidden = true;
@@ -802,7 +986,20 @@
       clearStages();
       syncControls();
       updateOverlay();
-      restoreCached(getVideoId(), $('yst-target').value);
+      const id = getVideoId();
+      if (id) restoreCached(id, currentSourceId(), $('yst-target').value);
+    });
+    $('yst-source').addEventListener('change', () => {
+      const id = getVideoId();
+      if (!id) return;
+      sourceByVideo.set(id, $('yst-source').value || 'auto');
+      lastCueKey = '';
+      lastNativeOffKey = '';
+      setStatus('');
+      clearStages();
+      syncControls();
+      updateOverlay();
+      restoreCached(id, currentSourceId(), $('yst-target').value);
     });
     $('yst-instructions').addEventListener('input', syncControls);
     $('yst-translate').addEventListener('click', () => runTranslate('full'));
@@ -840,16 +1037,16 @@
     window.addEventListener('yt-page-data-updated', onNavigate);
     window.addEventListener('pageshow', () => {
       const id = getVideoId();
-      if (id) restoreCached(id, $('yst-target').value);
+      if (id) restoreCached(id, currentSourceId(), $('yst-target').value);
     });
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState !== 'visible') return;
       const id = getVideoId();
-      if (id) restoreCached(id, $('yst-target').value);
+      if (id) restoreCached(id, currentSourceId(), $('yst-target').value);
     });
     wireEvents();
     onNavigate();
-    setInterval(updateOverlay, 200);
+    setInterval(updateOverlay, 100);
     setInterval(() => {
       if (getVideoId() !== currentVideoId) onNavigate();
     }, 500);

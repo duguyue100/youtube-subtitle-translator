@@ -18,7 +18,173 @@ test('get_panel params encode the video id protobuf', () => {
   const bytes = Buffer.from(b64, 'base64');
   assert.deepEqual([...bytes.subarray(0, 5)], [0xaa, 0x09, 0x0f, 0x0a, 0x0b]);
   assert.equal(bytes.subarray(5, 16).toString(), videoId);
-  assert.deepEqual([...bytes.subarray(16)], [0x18, 0x01]);
+  assert.deepEqual([...bytes.subarray(16)], [0x18, 0x04]);
+  assert.deepEqual([...Buffer.from(YST.encodePanelParams(videoId, 1), 'base64').subarray(16)], [0x18, 0x01]);
+});
+
+test('parseTranscriptLanguages reads the language menu and continuation tokens', () => {
+  const json = {
+    content: {
+      engagementPanelSectionListRenderer: {
+        header: {
+          engagementPanelTitleHeaderRenderer: {
+            actionButton: {
+              buttonRenderer: {
+                command: {
+                  showSheetCommand: {
+                    panelLoadingStrategy: {
+                      inlineContent: {
+                        sheetViewModel: {
+                          content: {
+                            transcriptSettingsViewModel: {
+                              settingsItems: [
+                                {
+                                  listItemViewModel: {
+                                    title: { content: 'Language' },
+                                    rendererContext: {
+                                      commandContext: {
+                                        onTap: {
+                                          innertubeCommand: {
+                                            showSheetCommand: {
+                                              panelLoadingStrategy: {
+                                                inlineContent: {
+                                                  sheetViewModel: {
+                                                    content: {
+                                                      listViewModel: {
+                                                        listItems: [
+                                                          {
+                                                            listItemViewModel: {
+                                                              title: { content: 'English' },
+                                                              rendererContext: {
+                                                                commandContext: {
+                                                                  onTap: {
+                                                                    serialCommand: {
+                                                                      commands: [
+                                                                        {
+                                                                          innertubeCommand: {
+                                                                            refreshPanelEndpoint: {
+                                                                              reloadContinuationData: { continuation: 'CONT_MANUAL' }
+                                                                            }
+                                                                          }
+                                                                        }
+                                                                      ]
+                                                                    }
+                                                                  }
+                                                                }
+                                                              }
+                                                            }
+                                                          },
+                                                          {
+                                                            listItemViewModel: {
+                                                              title: { content: 'English (auto-generated)' },
+                                                              rendererContext: {
+                                                                commandContext: {
+                                                                  onTap: {
+                                                                    innertubeCommand: {
+                                                                      refreshPanelEndpoint: {
+                                                                        reloadContinuationData: { continuation: 'CONT_ASR' }
+                                                                      }
+                                                                    }
+                                                                  }
+                                                                }
+                                                              }
+                                                            }
+                                                          }
+                                                        ]
+                                                      }
+                                                    }
+                                                  }
+                                                }
+                                              }
+                                            }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                },
+                                { switchListItemViewModel: { title: { content: 'Show insights' } } }
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  };
+  assert.deepEqual(YST.parseTranscriptLanguages(json), [
+    { title: 'English', continuation: 'CONT_MANUAL' },
+    { title: 'English (auto-generated)', continuation: 'CONT_ASR' }
+  ]);
+  assert.deepEqual(YST.parseTranscriptLanguages({ content: {} }), []);
+});
+
+test('splitSentences keeps sentences whole around punctuation quirks', () => {
+  assert.deepEqual(YST.splitSentences('No interruptions. This is a Christmas party just for me.'), [
+    'No interruptions.',
+    'This is a Christmas party just for me.'
+  ]);
+  assert.deepEqual(YST.splitSentences('메리 크리스마스.이 영상이 올라갈 때 지금 크리스마스 저녁일 텐데'), [
+    '메리 크리스마스.',
+    '이 영상이 올라갈 때 지금 크리스마스 저녁일 텐데'
+  ]);
+  assert.deepEqual(YST.splitSentences('It costs 35,000 won. Wait... really?! Yes.'), [
+    'It costs 35,000 won.',
+    'Wait...',
+    'really?!',
+    'Yes.'
+  ]);
+  assert.deepEqual(YST.splitSentences('He said "Go home." Then he left.'), ['He said "Go home."', 'Then he left.']);
+  assert.deepEqual(YST.splitSentences('no punctuation here'), ['no punctuation here']);
+  assert.deepEqual(YST.splitSentences('   '), []);
+});
+
+test('buildSentenceCues merges cross-block sentences and estimates timing', () => {
+  const segs = [
+    { i: 0, start: 0, t: '0:00', text: 'No interruptions. This is a party.' },
+    { i: 1, start: 8, t: '0:08', text: 'Merry Christmas. How are you' },
+    { i: 2, start: 12, t: '0:12', text: 'doing today? See you.' }
+  ];
+  const cues = YST.buildSentenceCues(segs, 'en');
+  assert.deepEqual(cues.map((c) => c.text), [
+    'No interruptions.',
+    'This is a party.',
+    'Merry Christmas.',
+    'How are you doing today?',
+    'See you.'
+  ]);
+  assert.deepEqual(cues.map((c) => c.i), [0, 1, 2, 3, 4]);
+  for (let i = 0; i < cues.length; i++) {
+    assert.ok(cues[i].end > cues[i].start, `cue ${i} has positive duration`);
+    if (i) assert.ok(cues[i].start >= cues[i - 1].start, `cue ${i} is ordered`);
+    if (i < cues.length - 1) assert.ok(cues[i].end <= cues[i + 1].start + 1e-9, `cue ${i} ends before next starts`);
+  }
+  assert.equal(cues[0].start, 0);
+  assert.ok(cues[1].start > 0 && cues[1].end <= 8);
+  assert.ok(cues[3].start >= 8 && cues[3].end <= 13.9);
+  assert.ok(cues[4].start >= cues[3].end - 1e-9);
+  assert.ok(cues[4].end > cues[4].start);
+  assert.deepEqual(YST.buildSentenceCues([], 'ko'), []);
+});
+
+test('progressive reveal tokens and prefixes', () => {
+  const en = YST.revealTokens('No one disturbs me. This is my party.', 'en');
+  assert.equal(YST.revealPrefix(en, 0), 'No');
+  assert.equal(YST.revealPrefix(en, 0.5), 'No one disturbs me.');
+  assert.equal(YST.revealPrefix(en, 0.6), 'No one disturbs me. This');
+  assert.equal(YST.revealPrefix(en, 1), 'No one disturbs me. This is my party.');
+  const zh = YST.revealTokens('没人打扰我。这是我的派对。', 'zh-Hans');
+  assert.equal(zh.length, 13);
+  assert.equal(YST.revealPrefix(zh, 0), '没');
+  assert.equal(YST.revealPrefix(zh, 1), '没人打扰我。这是我的派对。');
+  assert.equal(YST.revealPrefix([], 0.5), '');
 });
 
 test('extractWatchInfo reads client config, title and original caption language', () => {
@@ -30,10 +196,10 @@ test('extractWatchInfo reads client config, title and original caption language'
         defaultAudioTrackIndex: 0,
         audioTracks: [{ defaultCaptionTrackIndex: 0, captionTrackIndices: [3, 0, 1, 2] }],
         captionTracks: [
-          { languageCode: 'en', kind: 'asr' },
-          { languageCode: 'id', kind: 'asr' },
-          { languageCode: 'ja', kind: 'asr' },
-          { languageCode: 'ko', kind: 'asr' }
+          { languageCode: 'en', kind: 'asr', vssId: 'a.en', name: { simpleText: 'English (auto-generated)' } },
+          { languageCode: 'id', kind: 'asr', vssId: 'a.id', name: { simpleText: 'Indonesian (auto-generated)' } },
+          { languageCode: 'ja', kind: 'asr', vssId: 'a.ja', name: { simpleText: 'Japanese (auto-generated)' } },
+          { languageCode: 'ko', kind: 'asr', vssId: 'a.ko', name: { simpleText: 'Korean (auto-generated)' } }
         ]
       }
     }
@@ -50,6 +216,13 @@ test('extractWatchInfo reads client config, title and original caption language'
   assert.equal(info.title, 'A "quoted" 🎄 title');
   assert.equal(info.sourceLang, 'ko');
   assert.equal(info.playability, 'OK');
+  assert.equal(info.defaultTrackTitle, 'Korean (auto-generated)');
+  assert.deepEqual(info.tracks.map((t) => [t.title, t.languageCode, t.kind, t.vssId, t.isDefault]), [
+    ['English (auto-generated)', 'en', 'asr', 'a.en', false],
+    ['Indonesian (auto-generated)', 'id', 'asr', 'a.id', false],
+    ['Japanese (auto-generated)', 'ja', 'asr', 'a.ja', false],
+    ['Korean (auto-generated)', 'ko', 'asr', 'a.ko', true]
+  ]);
 
   const body = YST.buildPanelRequestBody(info, 'Zq4nJ3eSYkI', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/143.0.0.0 Safari/537.36');
   assert.equal(body.panelId, 'PAmodern_transcript_view');

@@ -13,7 +13,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return false;
   }
   if (msg.type === 'yst:captions') {
-    fetchCaptions(msg.videoId).then(sendResponse, (e) => sendResponse({ ok: false, error: String(e.message || e) }));
+    fetchCaptions(msg).then(sendResponse, (e) => sendResponse({ ok: false, error: String(e.message || e) }));
+    return true;
+  }
+  if (msg.type === 'yst:tracks') {
+    fetchTrackList(msg).then(sendResponse, (e) => sendResponse({ ok: false, error: String(e.message || e) }));
     return true;
   }
   if (msg.type === 'yst:chat') {
@@ -40,24 +44,33 @@ function cleanError(json, text) {
 
 // shortcut: only YouTube's get_panel transcript endpoint; if YouTube changes it,
 // fall back to hooking the player's timedtext request from the page.
-async function fetchCaptions(videoId) {
-  if (typeof videoId !== 'string' || !/^[A-Za-z0-9_-]{11}$/.test(videoId)) {
-    return { ok: false, error: 'Invalid video id.' };
-  }
+async function fetchWatchPage(videoId) {
   const watchRes = await fetch(`https://www.youtube.com/watch?v=${videoId}&hl=en`, {
     credentials: 'omit',
     headers: { 'Accept-Language': 'en-US,en;q=0.9' }
   });
-  if (!watchRes.ok) return { ok: false, error: `YouTube watch page returned HTTP ${watchRes.status}.` };
+  if (!watchRes.ok) throw new Error(`YouTube watch page returned HTTP ${watchRes.status}.`);
   const html = await watchRes.text();
   const info = YST.extractWatchInfo(html);
   if (!info.clientVersion || !info.visitorData) {
-    return {
-      ok: false,
-      error: `Could not read YouTube player config (${info.playability || 'unavailable'}). The video may be private, age-restricted, or YouTube changed its page.`
-    };
+    throw new Error(
+      `Could not read YouTube player config (${info.playability || 'unavailable'}). The video may be private, age-restricted, or YouTube changed its page.`
+    );
   }
-  const body = YST.buildPanelRequestBody(info, videoId, navigator.userAgent);
+  return info;
+}
+
+// Prefer the page's own YouTube client context (it includes configInfo, which makes
+// get_panel return the language/track menu). Fall back to a minimal client.
+function resolveClient(info, client, videoId) {
+  if (client && typeof client === 'object' && client.clientVersion && client.visitorData) {
+    // Force English UI strings so track titles match the titles from the watch HTML.
+    return { ...client, hl: 'en' };
+  }
+  return YST.buildPanelRequestBody(info, videoId, navigator.userAgent).context.client;
+}
+
+async function postPanel(client, videoId, payload) {
   const res = await fetch('https://www.youtube.com/youtubei/v1/get_panel?prettyPrint=false', {
     method: 'POST',
     credentials: 'omit',
@@ -65,11 +78,11 @@ async function fetchCaptions(videoId) {
       'Content-Type': 'application/json',
       'Content-Encoding': 'gzip',
       'X-Youtube-Client-Name': '1',
-      'X-Youtube-Client-Version': info.clientVersion,
+      'X-Youtube-Client-Version': client.clientVersion,
       Origin: 'https://www.youtube.com',
       Referer: `https://www.youtube.com/watch?v=${videoId}`
     },
-    body: await gzipJson(body)
+    body: await gzipJson({ context: { client }, ...payload })
   });
   const text = await res.text();
   if (!res.ok) return { ok: false, error: `YouTube transcript request failed (HTTP ${res.status}).` };
@@ -79,11 +92,113 @@ async function fetchCaptions(videoId) {
   } catch {
     return { ok: false, error: 'YouTube returned an unreadable transcript response.' };
   }
-  const segments = YST.parsePanelSegments(json);
-  if (!segments.length) {
-    return { ok: false, error: 'No transcript found for this video (captions may be disabled).' };
+  return { ok: true, json };
+}
+
+function sameLanguage(a, b) {
+  const x = String(a || '').toLowerCase();
+  const y = String(b || '').toLowerCase();
+  return !!x && !!y && (x === y || x.split('-')[0] === y.split('-')[0]);
+}
+
+// Auto = manual/creator track for the video's original language if one exists,
+// otherwise the video's default transcript track.
+function autoTrackTitle(info, languages) {
+  if (!languages.length) return '';
+  const titles = new Set(languages.map((l) => l.title));
+  const tracks = info.tracks || [];
+  const manual = tracks.find((t) => t.kind !== 'asr' && sameLanguage(t.languageCode, info.sourceLang) && titles.has(t.title));
+  if (manual) return manual.title;
+  const def = tracks.find((t) => t.isDefault && titles.has(t.title)) || tracks.find((t) => t.title === info.defaultTrackTitle && titles.has(t.title));
+  if (def) return def.title;
+  const langName = YST.languageName(info.sourceLang);
+  const byLangName = languages.find((l) => (l.title === langName || l.title.startsWith(langName + ' (')) && !/auto-generated/i.test(l.title));
+  if (byLangName) return byLangName.title;
+  const anyManual = tracks.find((t) => t.kind !== 'asr' && titles.has(t.title));
+  return anyManual ? anyManual.title : languages[0].title;
+}
+
+async function fetchTrackList(msg) {
+  const videoId = msg.videoId;
+  if (typeof videoId !== 'string' || !/^[A-Za-z0-9_-]{11}$/.test(videoId)) return { ok: false, error: 'Invalid video id.' };
+  try {
+    const info = await fetchWatchPage(videoId);
+    const client = resolveClient(info, msg.client, videoId);
+    const init = await postPanel(client, videoId, { panelId: 'PAmodern_transcript_view', params: YST.encodePanelParams(videoId) });
+    if (!init.ok) return { ok: false, error: init.error };
+    const languages = YST.parseTranscriptLanguages(init.json);
+    return {
+      ok: true,
+      title: info.title || '',
+      sourceLang: info.sourceLang || '',
+      tracks: languages.map((l) => l.title),
+      autoTitle: autoTrackTitle(info, languages)
+    };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
   }
-  return { ok: true, title: info.title || '', sourceLang: info.sourceLang || '', segments };
+}
+
+async function fetchCaptions(msg) {
+  const videoId = msg.videoId;
+  if (typeof videoId !== 'string' || !/^[A-Za-z0-9_-]{11}$/.test(videoId)) return { ok: false, error: 'Invalid video id.' };
+  const source = typeof msg.source === 'string' && msg.source ? msg.source : 'auto';
+  try {
+    const info = await fetchWatchPage(videoId);
+    const client = resolveClient(info, msg.client, videoId);
+    const init = await postPanel(client, videoId, { panelId: 'PAmodern_transcript_view', params: YST.encodePanelParams(videoId) });
+    if (!init.ok) return { ok: false, error: init.error };
+    const languages = YST.parseTranscriptLanguages(init.json);
+    const autoTitle = autoTrackTitle(info, languages);
+    const trackTitles = languages.map((l) => l.title);
+    const fetchByTitle = async (title) => {
+      const lang = languages.find((l) => l.title === title);
+      if (!lang) return null;
+      const r = await postPanel(client, videoId, { continuation: lang.continuation });
+      if (!r.ok) return null;
+      const segs = YST.parsePanelSegments(r.json);
+      return segs.length ? segs : null;
+    };
+
+    let segments = null;
+    let chosenTitle = '';
+    if (source === 'auto') {
+      if (autoTitle) {
+        segments = await fetchByTitle(autoTitle);
+        if (segments) chosenTitle = autoTitle;
+      }
+      if (!segments) {
+        segments = YST.parsePanelSegments(init.json);
+        chosenTitle = autoTitle || info.defaultTrackTitle || '';
+      }
+    } else {
+      if (languages.some((l) => l.title === source)) {
+        segments = await fetchByTitle(source);
+        if (segments) chosenTitle = source;
+      }
+      if (!segments && (!languages.length || source === info.defaultTrackTitle || source === autoTitle)) {
+        segments = YST.parsePanelSegments(init.json);
+        chosenTitle = source;
+      }
+      if (!segments || !segments.length) {
+        return { ok: false, error: `Source track "${source}" isn't available for this video. Pick another source subtitle track.` };
+      }
+    }
+    if (!segments || !segments.length) {
+      return { ok: false, error: 'No transcript found for this video (captions may be disabled).' };
+    }
+    return {
+      ok: true,
+      title: info.title || '',
+      sourceLang: info.sourceLang || '',
+      sourceTitle: chosenTitle,
+      tracks: trackTitles,
+      autoTitle,
+      segments
+    };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
 }
 
 function interpretJsonResponse(status, json, text) {
