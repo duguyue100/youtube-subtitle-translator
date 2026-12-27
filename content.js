@@ -54,6 +54,8 @@
   let shadow = null;
   let overlayHost = null;
   let overlayEl = null;
+  let overlayPrevEl = null;
+  let overlayCurEl = null;
   let overlayTextEl = null;
 
   const PANEL_CSS = `
@@ -105,13 +107,14 @@
 
   const OVERLAY_CSS = `
     :host { position: absolute; left: 0; right: 0; bottom: 11%; z-index: 60; pointer-events: none; }
-    #yst-wrap { display: flex; justify-content: flex-start; padding: 0 6%; box-sizing: border-box;
+    #yst-wrap { display: flex; justify-content: flex-start; padding: 0 12%; box-sizing: border-box;
       font-family: "YouTube Noto", Roboto, Arial, sans-serif; }
-    #yst-overlay { max-width: 88%; text-align: left; color: #fff; font-size: calc(clamp(16px, 1.9vw, 30px) * var(--yst-scale, 1.3));
+    #yst-overlay { max-width: 100%; text-align: left; color: #fff; font-size: calc(clamp(16px, 1.9vw, 30px) * var(--yst-scale, 1.3));
       line-height: 1.32; font-weight: 600; white-space: pre-wrap; background: rgba(8,8,8,.62);
       padding: 4px 12px 6px; border-radius: 6px;
       text-shadow: 0 1px 2px rgba(0,0,0,.9), 0 0 4px rgba(0,0,0,.9); }
-    #yst-overlay[hidden] { display: none; }
+    #yst-overlay-prev, #yst-overlay-cur { white-space: pre-wrap; text-align: left; }
+    #yst-overlay[hidden], #yst-overlay-prev[hidden], #yst-overlay-cur[hidden] { display: none; }
   `;
 
   function getVideoId() {
@@ -903,8 +906,10 @@
       overlayHost.id = 'yst-overlay-host';
       overlayHost.style.cssText = 'position:absolute;left:0;right:0;bottom:11%;z-index:60;pointer-events:none;';
       const root = overlayHost.attachShadow({ mode: 'open' });
-      root.innerHTML = `<style>${OVERLAY_CSS}</style><div id="yst-wrap"><div id="yst-overlay" hidden><span id="yst-overlay-text"></span></div></div>`;
+      root.innerHTML = `<style>${OVERLAY_CSS}</style><div id="yst-wrap"><div id="yst-overlay" hidden><div id="yst-overlay-prev" hidden></div><div id="yst-overlay-cur" hidden><span id="yst-overlay-text"></span></div></div></div>`;
       overlayEl = root.getElementById('yst-overlay');
+      overlayPrevEl = root.getElementById('yst-overlay-prev');
+      overlayCurEl = root.getElementById('yst-overlay-cur');
       overlayTextEl = root.getElementById('yst-overlay-text');
     }
     if (overlayHost.parentNode !== player) player.appendChild(overlayHost);
@@ -957,6 +962,11 @@
       return;
     }
     const t = video.currentTime;
+    if (video.ended) {
+      overlayEl.hidden = true;
+      lastCueKey = '';
+      return;
+    }
     const idx = findCueIndex(cues, t);
     if (idx < 0) {
       overlayEl.hidden = true;
@@ -964,24 +974,33 @@
       return;
     }
     const cue = cues[idx];
-    if (!(t >= cue.start && t < cue.end)) {
-      overlayEl.hidden = true;
-      lastCueKey = '';
-      return;
+    let prevIdx = -1;
+    let curIdx = -1;
+    let curShown = '';
+    if (t >= cue.start && t < cue.end) {
+      curIdx = idx;
+      prevIdx = idx - 1;
+      const full = result.lines[curIdx] || '';
+      if (full) {
+        const tokens = revealTokens(full, target);
+        curShown = revealPrefix(tokens, cueProgress(cue, t));
+      }
+    } else if (t >= cue.end) {
+      prevIdx = idx;
     }
-    const full = result.lines[idx] || '';
-    if (!full) {
+    const prevText = prevIdx >= 0 ? result.lines[prevIdx] || '' : '';
+    if (!prevText && !curShown) {
       overlayEl.hidden = true;
       lastCueKey = '';
       return;
     }
     turnOffNativeCaptionsOnce(videoId, sourceId, target);
-    const tokens = revealTokens(full, target);
-    const frac = cueProgress(cue, t);
-    const shown = revealPrefix(tokens, frac);
-    const key = `${idx}|${shown}`;
+    const key = `${prevIdx}|${prevText}|${curIdx}|${curShown}`;
     if (key !== lastCueKey) {
-      overlayTextEl.textContent = shown;
+      overlayPrevEl.textContent = prevText;
+      overlayPrevEl.hidden = !prevText;
+      overlayTextEl.textContent = curShown;
+      overlayCurEl.hidden = !curShown;
       lastCueKey = key;
     }
     overlayEl.hidden = false;
