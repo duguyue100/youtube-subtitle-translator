@@ -26,5 +26,5 @@ node --test
 
 - Captions come from undocumented YouTube endpoints and can break if YouTube changes them. Videos without captions, private/age-restricted videos, and live streams are unsupported.
 - Non-default source tracks are read from the YouTube player; if an ad is playing or the player is not ready, start the video / close the ad and retry.
-- Sentence timing is estimated from transcript timestamps and speech rate (no word-level timestamps). Native captions are turned off when the overlay appears.
+- Subtitle start/end timing comes from the player's caption track (word-level for auto-generated captions); if the player cannot be read, it falls back to transcript timestamps with estimated timing. Native captions are turned off when the overlay appears.
 - The API key needs access to the chosen model through OpenCode Go or pay-as-you-go credits. Cache entries are never evicted automatically and are removed with the extension.

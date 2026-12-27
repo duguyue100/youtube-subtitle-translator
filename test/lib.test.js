@@ -174,6 +174,70 @@ test('buildSentenceCues merges cross-block sentences and estimates timing', () =
   assert.deepEqual(YST.buildSentenceCues([], 'ko'), []);
 });
 
+test('buildSentenceCues uses word-level timedtext timings and marks', () => {
+  const body = JSON.stringify({
+    events: [
+      {
+        tStartMs: 1000,
+        dDurationMs: 2360,
+        segs: [
+          { utf8: 'Hello' },
+          { utf8: ' world.', tOffsetMs: 600 }
+        ]
+      },
+      {
+        tStartMs: 3360,
+        dDurationMs: 3000,
+        segs: [{ utf8: 'Next.' }]
+      },
+      {
+        tStartMs: 6919,
+        dDurationMs: 3201,
+        segs: [{ utf8: '>> Bye' }, { utf8: ' now.', tOffsetMs: 500 }]
+      }
+    ]
+  });
+  const segments = YST.parseJson3Captions(body);
+  const cues = YST.buildSentenceCues(segments, 'en');
+  assert.deepEqual(cues.map((c) => [c.text, c.start, c.end]), [
+    ['Hello world.', 1, 3.36],
+    ['Next.', 3.36, 6.36],
+    ['Bye now.', 6.919, 10.12]
+  ]);
+  const first = cues[0];
+  assert.equal(YST.cueProgress(first, 1), 0);
+  assert.ok(YST.cueProgress(first, 1.6) > 0.4 && YST.cueProgress(first, 1.6) < 0.6);
+  assert.ok(YST.cueProgress(first, 1.7) > 0.5 && YST.cueProgress(first, 1.7) < 1);
+  assert.equal(YST.cueProgress(first, 3.36), 1);
+  assert.equal(YST.cueProgress(first, 4.6), 1);
+  assert.equal(YST.cueProgress(cues[1], 5), 1);
+  assert.equal(YST.cueProgress(first, 0.5), 0);
+  assert.equal(YST.cueProgress({ start: 10, end: 12 }, 11), 0.5);
+});
+
+test('parseJson3Captions joins punctuation without extra spaces', () => {
+  const body = JSON.stringify({
+    events: [
+      {
+        tStartMs: 0,
+        dDurationMs: 1000,
+        segs: [
+          { utf8: 'Hello' },
+          { utf8: ' ,', tOffsetMs: 200 },
+          { utf8: ' there.', tOffsetMs: 500 }
+        ]
+      }
+    ]
+  });
+  const parsed = YST.parseJson3Captions(body);
+  assert.equal(parsed[0].text, 'Hello, there.');
+  assert.deepEqual(parsed[0].words.map((w) => [w.text, w.start, w.end]), [
+    ['Hello', 0, 0.2],
+    [',', 0.2, 0.5],
+    ['there.', 0.5, 1]
+  ]);
+});
+
 test('progressive reveal tokens and prefixes', () => {
   const en = YST.revealTokens('No one disturbs me. This is my party.', 'en');
   assert.equal(YST.revealPrefix(en, 0), 'No');
@@ -203,12 +267,14 @@ test('parseJson3Captions reads timedtext events, strips markers, dedupes and sor
       { tStartMs: 500, segs: [{ utf8: 'Earlier' }] }
     ]
   });
-  assert.deepEqual(YST.parseJson3Captions(body), [
-    { i: 0, start: 0.5, t: '0:00', text: 'Earlier' },
-    { i: 1, start: 1, t: '0:01', text: 'Hello world' },
-    { i: 2, start: 1.8, t: '0:01', text: 'Next line.' },
-    { i: 3, start: 2.5, t: '0:02', text: 'Next line.' }
+  const parsed = YST.parseJson3Captions(body);
+  assert.deepEqual(parsed.map((s) => [s.i, s.start, s.end, s.t, s.text]), [
+    [0, 0.5, 1, '0:00', 'Earlier'],
+    [1, 1, 1.8, '0:01', 'Hello world'],
+    [2, 1.8, 2.5, '0:01', 'Next line.'],
+    [3, 2.5, 3.5, '0:02', 'Next line.']
   ]);
+  assert.deepEqual(parsed[2].words, [{ text: 'Next line.', start: 1.8, end: 2.5 }]);
   assert.deepEqual(YST.parseJson3Captions('not json'), []);
   assert.deepEqual(YST.parseJson3Captions('{}'), []);
   assert.equal(parseJson3, YST.parseJson3Captions);

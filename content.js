@@ -11,12 +11,14 @@
     parseTranslation,
     languageName,
     buildSentenceCues,
+    cueProgress,
     revealTokens,
     revealPrefix,
     findCueIndex
   } = globalThis.YST;
 
   const DEFAULT_MODEL = 'deepseek-v4.1-flash';
+  const CUE_VERSION = 2;
   const MODEL_HINTS = [
     'deepseek-v4.1-flash',
     'hy4-flash',
@@ -434,6 +436,7 @@
     if (
       !tr &&
       cachedTr &&
+      cachedTr.cueVersion === CUE_VERSION &&
       Array.isArray(cachedTr.segments) &&
       cachedTr.segments.length &&
       Array.isArray(cachedTr.cues) &&
@@ -577,37 +580,57 @@
     let res = await sendWithKeepAlive({ type: 'yst:captions', videoId, source: sourceId, client });
     if (token !== runToken) throw new Error('cancelled');
     if (!res.ok && res.code === 'player' && res.track) {
-      updateStage('transcript', { state: 'active', detail: 'reading selected caption track from the player…' });
-      const capturedUrl = await captureCaptionFromPage(res.track);
-      if (token !== runToken) throw new Error('cancelled');
-      res = await sendWithKeepAlive({
-        type: 'yst:captions',
-        videoId,
-        source: sourceId,
-        client,
-        capturedUrl,
-        capturedTrack: res.track,
-        capturedMeta: {
-          title: res.title || '',
-          sourceLang: res.sourceLang || '',
-          tracks: Array.isArray(res.tracks) ? res.tracks : [],
-          autoTitle: res.autoTitle || ''
-        }
-      });
-      if (token !== runToken) throw new Error('cancelled');
+      let captureErr = null;
+      try {
+        updateStage('transcript', { state: 'active', detail: 'reading caption timing from the player…' });
+        const capturedUrl = await captureCaptionFromPage(res.track);
+        if (token !== runToken) throw new Error('cancelled');
+        const captured = await sendWithKeepAlive({
+          type: 'yst:captions',
+          videoId,
+          source: sourceId,
+          client,
+          capturedUrl,
+          capturedTrack: res.track,
+          capturedMeta: {
+            title: res.title || '',
+            sourceLang: res.sourceLang || '',
+            tracks: Array.isArray(res.tracks) ? res.tracks : [],
+            autoTitle: res.autoTitle || ''
+          }
+        });
+        if (token !== runToken) throw new Error('cancelled');
+        if (captured.ok) res = captured;
+        else captureErr = new Error(captured.error || 'Could not read captions from the player.');
+      } catch (e) {
+        if (token !== runToken) throw e;
+        captureErr = e;
+      }
+      if (!res.ok) {
+        const fallback = await sendWithKeepAlive({ type: 'yst:captions', videoId, source: sourceId, client, forcePanel: true });
+        if (token !== runToken) throw new Error('cancelled');
+        if (fallback && fallback.ok) res = fallback;
+        else throw captureErr || new Error(res.error || 'Could not fetch transcript.');
+      }
     }
     if (!res.ok) throw new Error(res.error || 'Could not fetch transcript.');
     const cues = buildSentenceCues(res.segments, res.sourceLang);
+    const storedSegments = res.segments.map((s) => {
+      const out = { i: s.i, start: s.start, t: s.t, text: s.text };
+      if (Number.isFinite(s.end)) out.end = s.end;
+      return out;
+    });
     const tr = {
       title: res.title || '',
       sourceLang: res.sourceLang || '',
       sourceTitle: res.sourceTitle || '',
-      segments: res.segments,
+      segments: storedSegments,
       cues
     };
     transcripts.set(memT, tr);
     applyTrackMeta(videoId, res);
     await saveCached(trStoreKey(videoId, sourceId), {
+      cueVersion: CUE_VERSION,
       title: tr.title,
       sourceLang: tr.sourceLang,
       sourceTitle: tr.sourceTitle,
@@ -954,7 +977,7 @@
     }
     turnOffNativeCaptionsOnce(videoId, sourceId, target);
     const tokens = revealTokens(full, target);
-    const frac = (t - cue.start) / Math.max(0.2, cue.end - cue.start);
+    const frac = cueProgress(cue, t);
     const shown = revealPrefix(tokens, frac);
     const key = `${idx}|${shown}`;
     if (key !== lastCueKey) {

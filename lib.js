@@ -131,23 +131,87 @@
       return [];
     }
     const events = Array.isArray(json && json.events) ? json.events : [];
-    const raw = [];
+    const rawEvents = [];
     for (const ev of events) {
       if (!ev || typeof ev !== 'object') continue;
       const startMs = Number(ev.tStartMs);
       if (!Number.isFinite(startMs) || startMs < 0) continue;
       const segs = Array.isArray(ev.segs) ? ev.segs : [];
-      let line = segs.map((s) => (s && typeof s.utf8 === 'string' ? s.utf8 : '')).join('');
-      line = line.replace(/\s+/g, ' ').trim();
-      line = line.replace(/^(?:>>\s*)+/, '').trim();
-      if (!line) continue;
-      const start = startMs / 1000;
-      const prev = raw[raw.length - 1];
-      if (prev && prev.text === line && Math.abs(prev.start - start) < 0.25) continue;
-      raw.push({ start, text: line });
+      const segInfos = [];
+      for (const seg of segs) {
+        if (!seg || typeof seg.utf8 !== 'string') continue;
+        const offsetRaw = Number(seg.tOffsetMs);
+        segInfos.push({
+          text: seg.utf8.replace(/\s+/g, ' '),
+          offset: Number.isFinite(offsetRaw) && offsetRaw > 0 ? offsetRaw : 0
+        });
+      }
+      const joined = segInfos.map((s) => s.text).join('').replace(/\s+/g, ' ').trim();
+      if (!joined) continue;
+      const tokenized = segInfos.some((s) => s.offset > 0);
+      const tokens = [];
+      if (tokenized) {
+        for (const si of segInfos) {
+          const token = si.text.trim().replace(/^(?:>>\s*)+/, '').trim();
+          if (token) tokens.push({ text: token, startMs: startMs + si.offset });
+        }
+      } else {
+        const token = joined.replace(/^(?:>>\s*)+/, '').trim();
+        if (token) tokens.push({ text: token, startMs });
+      }
+      if (!tokens.length) continue;
+      const eventText = tokens.reduce((acc, t) => {
+        if (acc && needsSpaceBetween(acc, t.text)) acc += ' ';
+        return acc + t.text;
+      }, '');
+      const prev = rawEvents[rawEvents.length - 1];
+      if (prev && prev.fullText === eventText && Math.abs(prev.startMs - startMs) < 250) continue;
+      const durRaw = Number(ev.dDurationMs);
+      rawEvents.push({
+        startMs,
+        endMs: Number.isFinite(durRaw) && durRaw > 0 ? startMs + durRaw : null,
+        tokens,
+        fullText: eventText
+      });
     }
-    raw.sort((a, b) => a.start - b.start);
-    return raw.map((s, i) => ({ i, start: s.start, t: formatTime(s.start), text: s.text }));
+    rawEvents.sort((a, b) => a.startMs - b.startMs);
+    for (let i = 0; i < rawEvents.length; i++) {
+      const e = rawEvents[i];
+      if (e.endMs === null) {
+        const next = rawEvents[i + 1];
+        e.endMs = next && next.startMs > e.startMs ? next.startMs : e.startMs + 1000;
+      }
+    }
+    const flat = [];
+    for (const e of rawEvents) {
+      e.flatStart = flat.length;
+      for (const t of e.tokens) flat.push({ text: t.text, startMs: t.startMs, eventEndMs: e.endMs });
+      e.flatEnd = flat.length;
+    }
+    for (let i = 0; i < flat.length; i++) {
+      const cur = flat[i];
+      const next = flat[i + 1];
+      let endMs = next && next.startMs > cur.startMs ? Math.min(next.startMs, cur.eventEndMs) : cur.eventEndMs;
+      if (!Number.isFinite(endMs) || endMs <= cur.startMs) endMs = cur.startMs + 500;
+      cur.endMs = endMs;
+    }
+    const segments = [];
+    for (const e of rawEvents) {
+      const words = flat.slice(e.flatStart, e.flatEnd).map((t) => ({
+        text: t.text,
+        start: t.startMs / 1000,
+        end: t.endMs / 1000
+      }));
+      if (!words.length) continue;
+      const line = words.reduce((acc, w) => {
+        if (acc && needsSpaceBetween(acc, w.text)) acc += ' ';
+        return acc + w.text;
+      }, '');
+      const start = words[0].start;
+      const end = Math.max(words[words.length - 1].end, start + 0.05);
+      segments.push({ i: segments.length, start, end, t: formatTime(start), text: line, words });
+    }
+    return segments;
   }
 
   function extractWatchInfo(html) {
@@ -401,30 +465,53 @@
     if (!a || !b) return false;
     const x = a[a.length - 1];
     const y = b[0];
+    if (/^[.,!?;:%)}\]，。！？、；：…」』）】]/.test(y)) return false;
+    if (/[([{（「『【]$/.test(x)) return false;
     return !(noSpace.test(x) || noSpace.test(y));
   }
 
   function buildSentenceCues(segments, sourceLang) {
     const spans = [];
     let combined = '';
-    for (let k = 0; k < segments.length; k++) {
-      const seg = segments[k];
-      const text = String(seg.text || '').replace(/\s+/g, ' ').trim();
-      if (!text) continue;
+    const addSpan = (rawText, timeStart, timeEnd) => {
+      const text = String(rawText || '').replace(/\s+/g, ' ').trim();
+      if (!text) return;
       if (combined && needsSpaceBetween(combined, text)) combined += ' ';
       const startChar = combined.length;
       combined += text;
       const endChar = combined.length;
-      const next = segments[k + 1];
-      const nextStart = next && next.start > seg.start ? next.start : NaN;
-      let timeEnd = seg.start + speechDuration(text, sourceLang);
-      if (Number.isFinite(nextStart)) timeEnd = Math.min(timeEnd, nextStart);
-      spans.push({
-        startChar,
-        endChar,
-        timeStart: seg.start,
-        timeEnd: Math.max(timeEnd, seg.start + 0.5)
-      });
+      const ts = Number.isFinite(timeStart) ? timeStart : 0;
+      let te = Number.isFinite(timeEnd) && timeEnd > ts ? timeEnd : ts + 0.5;
+      if (te <= ts) te = ts + 0.5;
+      const solid = text.replace(/\s+/g, '').length;
+      const lang = String(sourceLang || '').toLowerCase();
+      const cjk = /^(zh|ja|ko)/.test(lang) || isCjkHeavy(text);
+      const rate = cjk ? 5.6 : 13.5;
+      const markEnd = Math.min(te, ts + Math.max(0.15, solid / rate + 0.15));
+      spans.push({ startChar, endChar, timeStart: ts, timeEnd: te, markEnd: Math.max(ts + 0.05, markEnd) });
+    };
+    const hasExactTiming = segments.some((seg) => seg && (Number.isFinite(seg.end) || (Array.isArray(seg.words) && seg.words.length)));
+    for (let k = 0; k < segments.length; k++) {
+      const seg = segments[k];
+      if (!seg) continue;
+      if (Array.isArray(seg.words) && seg.words.length) {
+        for (const w of seg.words) addSpan(w.text, w.start, w.end);
+        continue;
+      }
+      const text = String(seg.text || '').replace(/\s+/g, ' ').trim();
+      if (!text) continue;
+      const segStart = Number.isFinite(seg.start) ? seg.start : 0;
+      let timeEnd;
+      if (Number.isFinite(seg.end) && seg.end > segStart) {
+        timeEnd = seg.end;
+      } else {
+        const next = segments[k + 1];
+        const nextStart = next && next.start > segStart ? next.start : NaN;
+        timeEnd = segStart + speechDuration(text, sourceLang);
+        if (Number.isFinite(nextStart)) timeEnd = Math.min(timeEnd, nextStart);
+        timeEnd = Math.max(timeEnd, segStart + 0.5);
+      }
+      addSpan(text, segStart, timeEnd);
     }
     if (!spans.length) return [];
 
@@ -452,75 +539,86 @@
     const maxDur = 9.5;
     const raw = [];
     const cues = [];
-    const splitRange = (r, depth = 0) => {
-      const text = combined.slice(r.start, r.end).trim();
-      if (!text) return [];
-      const start = timeAt(r.start, false);
-      const end = timeAt(r.end, true);
-      const dur = Math.max(0.1, end - start);
-      const len = r.end - r.start;
-      const maxChars = isCjkHeavy(text) ? 80 : 120;
-      if (depth > 40 || len < 6 || (dur <= maxDur && len <= maxChars)) return [r];
-      let target;
-      if (dur > maxDur) {
-        const threshold = start + maxDur * 0.95;
-        let lo = r.start + 1;
-        let hi = r.end - 1;
-        let best = hi;
-        while (lo <= hi) {
-          const mid = (lo + hi) >> 1;
-          if (timeAt(mid, true) >= threshold) {
-            best = mid;
-            hi = mid - 1;
-          } else {
-            lo = mid + 1;
-          }
+    const splitRange = (range) => {
+      const out = [];
+      const stack = [range];
+      let guard = 0;
+      while (stack.length && guard++ < 100000) {
+        const r = stack.pop();
+        const text = combined.slice(r.start, r.end).trim();
+        if (!text) continue;
+        const start = timeAt(r.start, false);
+        const end = timeAt(r.end, true);
+        const dur = Math.max(0.1, end - start);
+        const len = r.end - r.start;
+        const maxChars = isCjkHeavy(text) ? 80 : 120;
+        if (len < 6 || (dur <= maxDur && len <= maxChars)) {
+          out.push(r);
+          continue;
         }
-        target = best;
-      } else {
-        target = Math.round((r.start + r.end) / 2);
-      }
-      const minP = r.start + 1;
-      const maxP = r.end - 1;
-      target = clamp(target, minP, maxP);
-      const win = Math.max(6, Math.min(30, Math.round(len * 0.25)));
-      const lo = Math.max(minP, target - win);
-      const hi = Math.min(maxP, target + win);
-      const isPunctAt = (p) => ',;:，、；：.!?。！？…'.includes(combined[p - 1]);
-      const isSpaceAt = (p) => /\s/.test(combined[p - 1] || '') || /\s/.test(combined[p] || '');
-      let splitAt = -1;
-      for (let d = 0; d <= win && splitAt < 0; d++) {
-        for (const p of [target - d, target + d]) {
-          if (p >= lo && p <= hi && isPunctAt(p)) {
-            splitAt = p;
-            break;
+        let target;
+        if (dur > maxDur) {
+          const threshold = start + maxDur * 0.95;
+          let lo = r.start + 1;
+          let hi = r.end - 1;
+          let best = hi;
+          while (lo <= hi) {
+            const mid = (lo + hi) >> 1;
+            if (timeAt(mid, true) >= threshold) {
+              best = mid;
+              hi = mid - 1;
+            } else {
+              lo = mid + 1;
+            }
           }
+          target = best;
+        } else {
+          target = Math.round((r.start + r.end) / 2);
         }
-      }
-      for (let d = 0; d <= win && splitAt < 0; d++) {
-        for (const p of [target - d, target + d]) {
-          if (p >= lo && p <= hi && isSpaceAt(p)) {
-            splitAt = p;
-            break;
-          }
-        }
-      }
-      if (splitAt < 0) {
-        for (let d = win + 1; d < len && splitAt < 0; d++) {
+        const minP = r.start + 1;
+        const maxP = r.end - 1;
+        target = clamp(target, minP, maxP);
+        const win = Math.max(6, Math.min(30, Math.round(len * 0.25)));
+        const lo = Math.max(minP, target - win);
+        const hi = Math.min(maxP, target + win);
+        const isPunctAt = (p) => ',;:，、；：.!?。！？…'.includes(combined[p - 1]);
+        const isSpaceAt = (p) => /\s/.test(combined[p - 1] || '') || /\s/.test(combined[p] || '');
+        let splitAt = -1;
+        for (let d = 0; d <= win && splitAt < 0; d++) {
           for (const p of [target - d, target + d]) {
-            if (p >= minP && p <= maxP && isSpaceAt(p)) {
+            if (p >= lo && p <= hi && isPunctAt(p)) {
               splitAt = p;
               break;
             }
           }
         }
+        for (let d = 0; d <= win && splitAt < 0; d++) {
+          for (const p of [target - d, target + d]) {
+            if (p >= lo && p <= hi && isSpaceAt(p)) {
+              splitAt = p;
+              break;
+            }
+          }
+        }
+        if (splitAt < 0) {
+          for (let d = win + 1; d < len && splitAt < 0; d++) {
+            for (const p of [target - d, target + d]) {
+              if (p >= minP && p <= maxP && isSpaceAt(p)) {
+                splitAt = p;
+                break;
+              }
+            }
+          }
+        }
+        if (splitAt < 0 && isCjkHeavy(text)) splitAt = target;
+        if (splitAt <= r.start || splitAt >= r.end) {
+          out.push(r);
+          continue;
+        }
+        stack.push({ start: splitAt, end: r.end });
+        stack.push({ start: r.start, end: splitAt });
       }
-      if (splitAt < 0 && isCjkHeavy(text)) splitAt = target;
-      if (splitAt <= r.start || splitAt >= r.end) return [r];
-      return [
-        ...splitRange({ start: r.start, end: splitAt }, depth + 1),
-        ...splitRange({ start: splitAt, end: r.end }, depth + 1)
-      ];
+      return out;
     };
     for (const r of ranges) raw.push(...splitRange(r));
 
@@ -530,13 +628,69 @@
       let start = timeAt(r.start, false);
       let end = timeAt(r.end, true);
       if (cues.length && start < cues[cues.length - 1].start) start = cues[cues.length - 1].start;
-      end = Math.max(end + 0.3, start + 0.8);
-      cues.push({ i: cues.length, start, end, t: formatTime(start), text });
+      end = hasExactTiming ? Math.max(end, start + 0.2) : Math.max(end + 0.3, start + 0.8);
+      const dur = Math.max(0.05, end - start);
+      const marks = [];
+      const addMark = (t, f) => {
+        const tt = clamp(t - start, 0, dur);
+        const ff = clamp(f, 0, 1);
+        const last = marks[marks.length - 1];
+        if (!last) {
+          marks.push([tt, ff]);
+          return;
+        }
+        if (tt < last[0] - 1e-6) return;
+        if (Math.abs(tt - last[0]) < 1e-6) {
+          if (ff > last[1]) last[1] = ff;
+          return;
+        }
+        marks.push([tt, Math.max(ff, last[1])]);
+      };
+      addMark(start, 0);
+      const totalChars = Math.max(1, r.end - r.start);
+      for (const sp of spans) {
+        if (sp.endChar <= r.start) continue;
+        if (sp.startChar >= r.end) break;
+        const a = Math.max(sp.startChar, r.start);
+        const b = Math.min(sp.endChar, r.end);
+        const spanLen = Math.max(1, sp.endChar - sp.startChar);
+        const ta = sp.timeStart + ((sp.markEnd - sp.timeStart) * (a - sp.startChar)) / spanLen;
+        const tb = sp.timeStart + ((sp.markEnd - sp.timeStart) * (b - sp.startChar)) / spanLen;
+        addMark(ta, (a - r.start) / totalChars);
+        addMark(tb, (b - r.start) / totalChars);
+      }
+      addMark(end, 1);
+      const cleanMarks = marks.map(([mt, mf]) => [Math.round(mt * 1000) / 1000, Math.round(mf * 1000) / 1000]);
+      cues.push({ i: cues.length, start, end, t: formatTime(start), text, marks: cleanMarks });
     }
     for (let i = 0; i < cues.length - 1; i++) {
       if (cues[i].end > cues[i + 1].start) cues[i].end = Math.max(cues[i].start + 0.2, cues[i + 1].start);
     }
     return cues;
+  }
+
+  function cueProgress(cue, t) {
+    if (!cue) return 0;
+    const start = Number.isFinite(cue.start) ? cue.start : 0;
+    const end = Number.isFinite(cue.end) ? cue.end : start + 0.2;
+    const dur = Math.max(0.05, end - start);
+    const linear = clamp((t - start) / dur, 0, 1);
+    const marks = Array.isArray(cue.marks) ? cue.marks : null;
+    if (!marks || marks.length < 2) return linear;
+    const rel = t - start;
+    if (rel <= marks[0][0]) return clamp(marks[0][1], 0, 1);
+    for (let i = 1; i < marks.length; i++) {
+      if (rel <= marks[i][0]) {
+        const t0 = marks[i - 1][0];
+        const f0 = marks[i - 1][1];
+        const t1 = marks[i][0];
+        const f1 = marks[i][1];
+        if (t1 <= t0) return clamp(f1, 0, 1);
+        const p = clamp((rel - t0) / (t1 - t0), 0, 1);
+        return clamp(f0 + (f1 - f0) * p, 0, 1);
+      }
+    }
+    return clamp(marks[marks.length - 1][1], 0, 1);
   }
 
   function revealTokens(text, target) {
@@ -603,6 +757,7 @@
     splitSentences,
     speechDuration,
     buildSentenceCues,
+    cueProgress,
     revealTokens,
     revealPrefix,
     cueEnd,

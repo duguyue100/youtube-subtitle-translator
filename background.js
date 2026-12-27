@@ -197,7 +197,32 @@ async function fetchCaptions(msg) {
   const source = typeof msg.source === 'string' && msg.source ? msg.source : 'auto';
   try {
     if (msg.capturedUrl) return await fetchCapturedCaptions(msg);
+    const forcePanel = !!msg.forcePanel;
     const info = await fetchWatchPage(videoId);
+    if (!forcePanel) {
+      const playerTitles = availableTrackTitles(info, []);
+      const playerAutoTitle = autoTrackTitle(info, []);
+      const playerByTitle = new Map((info.tracks || []).map((t) => [t.title, t]));
+      const requested = source === 'auto' ? playerAutoTitle || info.defaultTrackTitle || '' : source;
+      const targetTrack = playerByTitle.get(requested) || (source === 'auto' ? (info.tracks || []).find((t) => t.isDefault) : null) || null;
+      if (targetTrack) {
+        return {
+          ok: false,
+          code: 'player',
+          error: 'Read the caption track from the YouTube player.',
+          title: info.title || '',
+          sourceLang: info.sourceLang || '',
+          tracks: playerTitles,
+          autoTitle: playerAutoTitle,
+          track: {
+            title: targetTrack.title,
+            languageCode: targetTrack.languageCode || '',
+            kind: targetTrack.kind || '',
+            vssId: targetTrack.vssId || ''
+          }
+        };
+      }
+    }
     const client = resolveClient(info, msg.client, videoId);
     const init = await postPanel(client, videoId, { panelId: 'PAmodern_transcript_view', params: YST.encodePanelParams(videoId) });
     if (!init.ok) return { ok: false, error: init.error };
@@ -236,21 +261,27 @@ async function fetchCaptions(msg) {
       const targetTitle = autoTitle || info.defaultTrackTitle || '';
       let resolved = targetTitle ? await resolveTrack(targetTitle) : null;
       if (resolved && resolved.needsPlayer) {
-        return {
-          ok: false,
-          code: 'player',
-          error: 'This caption track needs to be read from the YouTube player.',
-          title: info.title || '',
-          sourceLang: info.sourceLang || '',
-          tracks: trackTitles,
-          autoTitle,
-          track: {
-            title: resolved.track.title,
-            languageCode: resolved.track.languageCode || '',
-            kind: resolved.track.kind || '',
-            vssId: resolved.track.vssId || ''
-          }
-        };
+        if (!forcePanel) {
+          return {
+            ok: false,
+            code: 'player',
+            error: 'This caption track needs to be read from the YouTube player.',
+            title: info.title || '',
+            sourceLang: info.sourceLang || '',
+            tracks: trackTitles,
+            autoTitle,
+            track: {
+              title: resolved.track.title,
+              languageCode: resolved.track.languageCode || '',
+              kind: resolved.track.kind || '',
+              vssId: resolved.track.vssId || ''
+            }
+          };
+        }
+        const segs = YST.parsePanelSegments(init.json);
+        resolved = segs.length
+          ? { segments: segs, chosenTitle: info.defaultTrackTitle || targetTitle, track: playerByTitle.get(info.defaultTrackTitle) || null }
+          : null;
       }
       if (!resolved) {
         const segs = YST.parsePanelSegments(init.json);
@@ -286,21 +317,24 @@ async function fetchCaptions(msg) {
       return { ok: false, error: `Source track "${source}" isn't available for this video. Pick another source subtitle track.` };
     }
     if (resolved.needsPlayer) {
-      return {
-        ok: false,
-        code: 'player',
-        error: 'This caption track needs to be read from the YouTube player.',
-        title: info.title || '',
-        sourceLang: info.sourceLang || '',
-        tracks: trackTitles,
-        autoTitle,
-        track: {
-          title: resolved.track.title,
-          languageCode: resolved.track.languageCode || '',
-          kind: resolved.track.kind || '',
-          vssId: resolved.track.vssId || ''
-        }
-      };
+      if (!forcePanel) {
+        return {
+          ok: false,
+          code: 'player',
+          error: 'This caption track needs to be read from the YouTube player.',
+          title: info.title || '',
+          sourceLang: info.sourceLang || '',
+          tracks: trackTitles,
+          autoTitle,
+          track: {
+            title: resolved.track.title,
+            languageCode: resolved.track.languageCode || '',
+            kind: resolved.track.kind || '',
+            vssId: resolved.track.vssId || ''
+          }
+        };
+      }
+      return { ok: false, error: `Source track "${source}" isn't available without the YouTube player.` };
     }
     const chosenTrack = resolved.track || playerByTitle.get(source) || null;
     return {

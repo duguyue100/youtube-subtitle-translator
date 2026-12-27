@@ -212,9 +212,15 @@
     var videoId = currentVideoId();
     var player = await waitPlayer();
     if (!player) throw new Error('The YouTube player is not ready yet. Reload the page and try again.');
-    var playerTracks = getPlayerTracks(player);
-    var target = findTrack(playerTracks, track);
-    if (!target || !target.baseUrl) {
+    var target = null;
+    for (var t = 0; t < 50 && !target; t++) {
+      target = findTrack(getPlayerTracks(player), track);
+      if (!target || !target.baseUrl) {
+        target = null;
+        await sleep(100);
+      }
+    }
+    if (!target) {
       throw new Error('That caption track is not offered by the YouTube player.');
     }
 
