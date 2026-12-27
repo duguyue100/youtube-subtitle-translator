@@ -1,4 +1,3 @@
-// Content script: panel UI, translation pipeline, subtitle overlay.
 (() => {
   'use strict';
 
@@ -38,10 +37,10 @@
     'ses_' +
     Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
 
-  const transcripts = new Map(); // `${videoId}|${sourceId}` -> { title, sourceLang, sourceTitle, segments, cues }
-  const results = new Map(); // `${videoId}|${sourceId}|${target}` -> { lines }
-  const sourceByVideo = new Map(); // videoId -> 'auto' | source track title
-  const trackLists = new Map(); // videoId -> { tracks: [title], autoTitle }
+  const transcripts = new Map();
+  const results = new Map();
+  const sourceByVideo = new Map();
+  const trackLists = new Map();
   const trackLoading = new Set();
   let currentVideoId = null;
   let runToken = 0;
@@ -133,7 +132,6 @@
     return `${videoId}|${sourceId}|${target}`;
   }
 
-  // 'auto' keeps the old cache keys so existing default caches still load.
   function trStoreKey(videoId, sourceId) {
     return sourceId === 'auto' ? `tr:${videoId}` : `tr:${videoId}:${encodeURIComponent(sourceId)}`;
   }
@@ -147,7 +145,6 @@
   }
 
   let ctxSeq = 0;
-  // Ask page.js (MAIN world) for the page's YouTube client context.
   function getPageClient() {
     return new Promise((resolve) => {
       const id = `ctx_${Date.now()}_${++ctxSeq}`;
@@ -184,8 +181,6 @@
   }
 
   let capSeq = 0;
-  // Ask page.js (MAIN world) to make the YouTube player load a specific caption
-  // track and return its timedtext URL (with YouTube's proof-of-origin token).
   function captureCaptionFromPage(track) {
     return new Promise((resolve, reject) => {
       const id = `cap_${Date.now()}_${++capSeq}`;
@@ -265,7 +260,6 @@
         }
       }
     } catch {
-      // Track list is optional; Auto still works without the page context.
     } finally {
       trackLoading.delete(videoId);
     }
@@ -340,7 +334,6 @@
     el.dataset.kind = kind;
   }
 
-  // Stage checklist for the current run.
   let stages = [];
 
   function setStages(mode) {
@@ -396,12 +389,10 @@
     return parts.filter(Boolean).join(' · ');
   }
 
-  // Cache lives in chrome.storage.local, so it survives reloads and browser restarts.
   async function saveCached(key, value) {
     try {
       await chrome.storage.local.set({ [key]: value });
     } catch {
-      // Best effort; translation still works without the cache.
     }
   }
 
@@ -481,7 +472,6 @@
     }
   }
 
-  // If another tab finishes (or revises) a translation for this video, pick it up here.
   function onStorageChanged(changes, area) {
     if (area !== 'local') return;
     const videoId = getVideoId();
@@ -572,7 +562,6 @@
     });
   }
 
-  // Long LLM calls can outlive the service worker's idle timer; pings keep it alive.
   function sendWithKeepAlive(msg) {
     const timer = setInterval(() => {
       chrome.runtime.sendMessage({ type: 'yst:ping' }, () => void chrome.runtime.lastError);
@@ -672,7 +661,6 @@
     let parsed = null;
     let lastErr = new Error('Translation failed.');
 
-    // Retry once when the reply is not parseable JSON at all.
     for (let attempt = 0; attempt < 2; attempt++) {
       raw = await callModel(messages, token, addTokens, { ...meta, total: ids.length });
       try {
@@ -685,7 +673,6 @@
     if (!parsed) throw lastErr;
     if (!parsed.missing.length) return parsed;
 
-    // A few missing ids: ask for just those, keeping the previous reply as context.
     const missingIds = parsed.missing;
     if (missingIds.length <= Math.max(5, Math.ceil(ids.length * 0.1))) {
       const repairMessages = [
@@ -818,8 +805,6 @@
       }
       updateStage(stageKey, { state: 'done', detail: `${segments.length} lines` });
 
-      // Checkpoint the translation before the review pass, so leaving the page during
-      // review still leaves a usable cached result.
       if (!isRevision) {
         await saveCached(resStoreKey(videoId, sourceId, target), { lines: out.slice(), savedAt: Date.now(), reviewed: false });
       }
@@ -893,7 +878,6 @@
     if (!overlayHost || !overlayHost.isConnected) {
       overlayHost = document.createElement('div');
       overlayHost.id = 'yst-overlay-host';
-      // Inline host styles beat YouTube's page CSS (which overrides shadow :host padding/layout).
       overlayHost.style.cssText = 'position:absolute;left:0;right:0;bottom:11%;z-index:60;pointer-events:none;';
       const root = overlayHost.attachShadow({ mode: 'open' });
       root.innerHTML = `<style>${OVERLAY_CSS}</style><div id="yst-wrap"><div id="yst-overlay" hidden><span id="yst-overlay-text"></span></div></div>`;
@@ -915,7 +899,6 @@
         player.setOption('captions', 'track', {});
       }
     } catch {
-      // Native captions stay as they are.
     }
   }
 
@@ -970,7 +953,6 @@
       return;
     }
     turnOffNativeCaptionsOnce(videoId, sourceId, target);
-    // Reveal the sentence progressively as it is spoken, keeping it in one block.
     const tokens = revealTokens(full, target);
     const frac = (t - cue.start) / Math.max(0.2, cue.end - cue.start);
     const shown = revealPrefix(tokens, frac);
@@ -1074,7 +1056,6 @@
     try {
       saved = await chrome.storage.local.get(['apiKey', 'model', 'target', 'size']);
     } catch {
-      // First run / storage unavailable: defaults are fine.
     }
     $('yst-key').value = saved.apiKey || '';
     const wantModel = saved.model || DEFAULT_MODEL;

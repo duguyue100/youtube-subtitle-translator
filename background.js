@@ -1,10 +1,9 @@
-// Service worker: fetches YouTube transcripts and proxies LLM calls to OpenCode.
 importScripts('lib.js');
 
 const GO_BASE = 'https://opencode.ai/inference/go';
 const PAYG_BASE = 'https://opencode.ai/inference';
 const DEFAULT_MODEL = 'deepseek-v4.1-flash';
-let workingBase = -1; // 0 = Go, 1 = pay-as-you-go; remembered until the worker restarts
+let workingBase = -1;
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg !== 'object') return false;
@@ -42,8 +41,6 @@ function cleanError(json, text) {
   );
 }
 
-// shortcut: only YouTube's get_panel transcript endpoint; if YouTube changes it,
-// fall back to hooking the player's timedtext request from the page.
 async function fetchWatchPage(videoId) {
   const watchRes = await fetch(`https://www.youtube.com/watch?v=${videoId}&hl=en`, {
     credentials: 'omit',
@@ -60,11 +57,8 @@ async function fetchWatchPage(videoId) {
   return info;
 }
 
-// Prefer the page's own YouTube client context (it includes configInfo, which makes
-// get_panel return the language/track menu). Fall back to a minimal client.
 function resolveClient(info, client, videoId) {
   if (client && typeof client === 'object' && client.clientVersion && client.visitorData) {
-    // Force English UI strings so track titles match the titles from the watch HTML.
     return { ...client, hl: 'en' };
   }
   return YST.buildPanelRequestBody(info, videoId, navigator.userAgent).context.client;
@@ -101,8 +95,6 @@ function sameLanguage(a, b) {
   return !!x && !!y && (x === y || x.split('-')[0] === y.split('-')[0]);
 }
 
-// All selectable source tracks: the player's caption tracks (manual/ASR, every
-// exposed language), plus any extras only listed by the transcript panel menu.
 function availableTrackTitles(info, languages) {
   const out = [];
   for (const t of info.tracks || []) {
@@ -114,8 +106,6 @@ function availableTrackTitles(info, languages) {
   return out;
 }
 
-// Auto = manual/creator track for the video's original language if one exists,
-// otherwise the video's default transcript track.
 function autoTrackTitle(info, languages) {
   const titles = availableTrackTitles(info, languages);
   if (!titles.length) return '';
@@ -144,9 +134,6 @@ async function fetchTrackList(msg) {
   try {
     const info = await fetchWatchPage(videoId);
     let languages = [];
-    // The player's captionTracks list is complete and reliable; get_panel's
-    // transcript language menu is A/B-tested and often missing. Keep it only
-    // as a fallback/extra source when the player exposes no tracks.
     if (!info.tracks.length) {
       const client = resolveClient(info, msg.client, videoId);
       const init = await postPanel(client, videoId, { panelId: 'PAmodern_transcript_view', params: YST.encodePanelParams(videoId) });
@@ -169,7 +156,6 @@ function validateTimedtextUrl(raw) {
     const u = new URL(raw);
     if (u.protocol !== 'https:' || !/(^|\.)youtube\.com$/i.test(u.hostname)) return null;
     if (u.pathname !== '/api/timedtext' || !u.searchParams.get('pot')) return null;
-    // Never ask timedtext for an auto-translated stream; we want the actual track.
     u.searchParams.delete('tlang');
     u.searchParams.set('fmt', 'json3');
     return u.toString();
@@ -352,12 +338,9 @@ function sendProgress(tabId, requestId, data) {
   try {
     chrome.tabs.sendMessage(tabId, { type: 'yst:progress', requestId, ...data }, () => void chrome.runtime.lastError);
   } catch {
-    // The tab went away; nothing to update.
   }
 }
 
-// Streams the chat completion so the panel can show live progress. Falls back to
-// parsing a plain JSON body if the server answers without SSE.
 async function requestOnce(base, apiKey, body, sessionId, onProgress) {
   let res;
   try {
@@ -380,7 +363,6 @@ async function requestOnce(base, apiKey, body, sessionId, onProgress) {
     try {
       json = JSON.parse(text);
     } catch {
-      // plain text error
     }
     return interpretJsonResponse(res.status, json, text);
   }
@@ -390,7 +372,6 @@ async function requestOnce(base, apiKey, body, sessionId, onProgress) {
     try {
       json = JSON.parse(text);
     } catch {
-      // unreadable body
     }
     return interpretJsonResponse(res.status, json, text);
   }
@@ -487,8 +468,6 @@ async function chat(msg, tabId) {
   if (!model) return { ok: false, error: 'Enter a model ID first.' };
   if (!Array.isArray(msg.messages) || !msg.messages.length) return { ok: false, error: 'No messages to send.' };
 
-  // OpenCode Go models accept at least 64k output tokens (Hy4.1 flash is capped at
-  // 65536; 64k leaves room for reasoning models that think before answering).
   const body = JSON.stringify({
     model,
     messages: msg.messages,
@@ -508,8 +487,6 @@ async function chat(msg, tabId) {
       return { ok: true, content: r.content, usage: r.usage };
     }
     last = r;
-    // A Go key fails on the Go endpoint with 403 when there is no Go subscription,
-    // and pay-as-you-go-only models may return 400/404 there; try the other base then.
     const mayRetryOther = idx === 0 && (r.status === 403 || r.status === 400 || r.status === 404);
     if (!mayRetryOther) break;
   }

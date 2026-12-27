@@ -1,4 +1,3 @@
-// Pure helpers shared by background.js, content.js and Node tests.
 (function (root) {
   'use strict';
 
@@ -28,8 +27,6 @@
     return h ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`;
   }
 
-  // YouTube's modern transcript panel (youtubei/v1/get_panel) only needs the video id,
-  // encoded as a small protobuf message.
   function encodePanelParams(videoId, tail = 4) {
     const bytes = [0xaa, 0x09, 0x0f, 0x0a, 0x0b, ...new TextEncoder().encode(videoId), 0x18, tail];
     let bin = '';
@@ -67,8 +64,6 @@
     };
   }
 
-  // The get_panel response embeds the transcript panel's language menu, where each
-  // available source track (manual/ASR/other languages) has a continuation token.
   function parseTranscriptLanguages(json) {
     const out = [];
     let settings = null;
@@ -128,9 +123,6 @@
     return found.map((s, i) => ({ i, start: s.start, t: formatTime(s.start), text: s.text }));
   }
 
-  // Parse YouTube's timedtext JSON3 (used when a specific caption track is read
-  // from the player). Consecutive events are caption lines, including line-wrap
-  // fragments and rolling newline markers; sentence cues merge them later.
   function parseJson3Captions(text) {
     let json;
     try {
@@ -210,7 +202,6 @@
         if (!info.title && p.videoDetails && p.videoDetails.title) info.title = p.videoDetails.title;
       }
     } catch {
-      // Keep whatever the regex extraction found.
     }
     return info;
   }
@@ -243,7 +234,6 @@
     return chunks;
   }
 
-  // Parse the model's JSON array and map it back onto the expected segment ids.
   function parseTranslation(raw, ids) {
     let s = String(raw == null ? '' : raw).trim();
     s = s.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
@@ -356,8 +346,6 @@
     ];
   }
 
-  // Sentence ranges [start, end) in a text, tolerating CJK punctuation, missing
-  // spaces after a period, ellipses, quotes, and decimal numbers.
   function splitSentenceRanges(text) {
     const s = String(text || '');
     const ranges = [];
@@ -366,8 +354,8 @@
       const ch = s[i];
       if (!'.!?。！？…'.includes(ch)) continue;
       if (ch === '.') {
-        if (s[i + 1] === '.') continue; // wait for the last dot of an ellipsis
-        if (/\d/.test(s[i - 1] || '') && /\d/.test(s[i + 1] || '')) continue; // decimal
+        if (s[i + 1] === '.') continue;
+        if (/\d/.test(s[i - 1] || '') && /\d/.test(s[i + 1] || '')) continue;
       }
       let j = i + 1;
       while (j < s.length && '.!?。！？…'.includes(s[j])) j++;
@@ -400,7 +388,6 @@
     return solid > 0 && cjk >= solid * 0.3;
   }
 
-  // Estimated spoken duration of a transcript segment (speech rate + small pause).
   function speechDuration(text, sourceLang) {
     const solid = String(text || '').replace(/\s+/g, '').length;
     const lang = String(sourceLang || '').toLowerCase();
@@ -410,15 +397,13 @@
   }
 
   function needsSpaceBetween(a, b) {
-    const noSpace = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/; // Han + Kana (Korean uses spaces)
+    const noSpace = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
     if (!a || !b) return false;
     const x = a[a.length - 1];
     const y = b[0];
     return !(noSpace.test(x) || noSpace.test(y));
   }
 
-  // Turn YouTube's ~8s transcript blocks into complete-sentence cues with estimated
-  // start/end times. Sentences continued across blocks are merged into one cue.
   function buildSentenceCues(segments, sourceLang) {
     const spans = [];
     let combined = '';
@@ -554,7 +539,6 @@
     return cues;
   }
 
-  // Progressive reveal helpers: English reveals whole words, Chinese reveals characters.
   function revealTokens(text, target) {
     const s = String(text || '');
     if (target === 'zh-Hans') return Array.from(s);
@@ -568,9 +552,6 @@
     return tokens.slice(0, n).join('').replace(/\s+$/, '');
   }
 
-  // get_panel only gives start times, so estimate how long a subtitle should stay up:
-  // never past the next segment, but don't leave it hanging during long silences either.
-  // Count entries started in a partially streamed JSON array, for progress display.
   function countJsonItems(text) {
     const m = String(text || '').match(/"i"\s*:\s*-?\d+/g);
     return m ? m.length : 0;

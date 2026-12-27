@@ -1,7 +1,3 @@
-// MAIN-world bridge for content.js (isolated world):
-// 1. Reads the page's YouTube client context for the transcript panel.
-// 2. Builds timedtext URLs for a specific player caption track using the
-//    proof-of-origin token (pot) that the player attaches to its own requests.
 (function () {
   'use strict';
 
@@ -15,7 +11,6 @@
       capturedTimedtext.push({ url: u.toString(), at: performance.now() });
       if (capturedTimedtext.length > 60) capturedTimedtext.shift();
     } catch {
-      // Ignore malformed URLs from the page.
     }
   }
 
@@ -30,7 +25,6 @@
         var url = typeof input === 'string' ? input : input && input.url;
         if (looksLikeTimedtext(url)) recordTimedtext(url);
       } catch {
-        // Never break the page's fetch.
       }
       return origFetch.apply(this, arguments);
     };
@@ -41,7 +35,6 @@
     try {
       if (looksLikeTimedtext(url)) this.__ystTimedtextUrl = url;
     } catch {
-      // Ignore.
     }
     return origOpen.apply(this, arguments);
   };
@@ -50,7 +43,6 @@
     try {
       if (this.__ystTimedtextUrl) recordTimedtext(this.__ystTimedtextUrl);
     } catch {
-      // Ignore.
     }
     return origSend.apply(this, arguments);
   };
@@ -175,7 +167,6 @@
         candidates.push({ languageCode: cur.languageCode, kind: cur.kind || '', vssId: cur.vss_id || '' });
       }
     } catch {
-      // Ignore.
     }
     var playerTracks = getPlayerTracks(player);
     for (var i = 0; i < playerTracks.length && candidates.length < 4; i++) {
@@ -189,7 +180,6 @@
     try {
       player.setOption('captions', 'track', {});
     } catch {
-      // Ignore.
     }
     await sleep(120);
     for (var c = 0; c < candidates.length; c++) {
@@ -197,7 +187,6 @@
       try {
         player.setOption('captions', 'track', trackOption(candidates[c]));
       } catch {
-        // Try the next track.
       }
       for (var j = 0; j < 26; j++) {
         await sleep(120);
@@ -206,7 +195,6 @@
           try {
             player.setOption('captions', 'track', {});
           } catch {
-            // Ignore.
           }
           return rec;
         }
@@ -215,7 +203,6 @@
     try {
       player.setOption('captions', 'track', {});
     } catch {
-      // Ignore.
     }
     return null;
   }
@@ -231,8 +218,6 @@
       throw new Error('That caption track is not offered by the YouTube player.');
     }
 
-    // The pot token is per-video, not per-track: capture any caption request
-    // the player made, or trigger one, then reuse it on the chosen track's URL.
     var tokenRec = findCapturedPot(videoId);
     if (!tokenRec) tokenRec = await triggerAnyCaptionToken(player, videoId);
     if (!tokenRec) {
