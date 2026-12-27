@@ -101,21 +101,41 @@ function sameLanguage(a, b) {
   return !!x && !!y && (x === y || x.split('-')[0] === y.split('-')[0]);
 }
 
+// All selectable source tracks: the player's caption tracks (manual/ASR, every
+// exposed language), plus any extras only listed by the transcript panel menu.
+function availableTrackTitles(info, languages) {
+  const out = [];
+  for (const t of info.tracks || []) {
+    if (t.title && !out.includes(t.title)) out.push(t.title);
+  }
+  for (const l of languages || []) {
+    if (l.title && !out.includes(l.title)) out.push(l.title);
+  }
+  return out;
+}
+
 // Auto = manual/creator track for the video's original language if one exists,
 // otherwise the video's default transcript track.
 function autoTrackTitle(info, languages) {
-  if (!languages.length) return '';
-  const titles = new Set(languages.map((l) => l.title));
+  const titles = availableTrackTitles(info, languages);
+  if (!titles.length) return '';
+  const titleSet = new Set(titles);
   const tracks = info.tracks || [];
-  const manual = tracks.find((t) => t.kind !== 'asr' && sameLanguage(t.languageCode, info.sourceLang) && titles.has(t.title));
+  const manual = tracks.find((t) => t.kind !== 'asr' && sameLanguage(t.languageCode, info.sourceLang) && titleSet.has(t.title));
   if (manual) return manual.title;
-  const def = tracks.find((t) => t.isDefault && titles.has(t.title)) || tracks.find((t) => t.title === info.defaultTrackTitle && titles.has(t.title));
+  const def = tracks.find((t) => t.isDefault && titleSet.has(t.title)) || tracks.find((t) => t.title === info.defaultTrackTitle && titleSet.has(t.title));
   if (def) return def.title;
   const langName = YST.languageName(info.sourceLang);
-  const byLangName = languages.find((l) => (l.title === langName || l.title.startsWith(langName + ' (')) && !/auto-generated/i.test(l.title));
-  if (byLangName) return byLangName.title;
-  const anyManual = tracks.find((t) => t.kind !== 'asr' && titles.has(t.title));
-  return anyManual ? anyManual.title : languages[0].title;
+  const byMenuName = (languages || []).find((l) => (l.title === langName || l.title.startsWith(langName + ' (')) && !/auto-generated/i.test(l.title));
+  if (byMenuName) return byMenuName.title;
+  const playerManualLang = tracks.find((t) => t.kind !== 'asr' && sameLanguage(t.languageCode, info.sourceLang) && titleSet.has(t.title));
+  if (playerManualLang) return playerManualLang.title;
+  const anyManual = tracks.find((t) => t.kind !== 'asr' && titleSet.has(t.title));
+  if (anyManual) return anyManual.title;
+  const byLang = tracks.find((t) => sameLanguage(t.languageCode, info.sourceLang) && titleSet.has(t.title));
+  if (byLang) return byLang.title;
+  const byPrefix = titles.find((t) => t === langName || t.startsWith(langName + ' (') || t.startsWith(langName + ' -'));
+  return byPrefix || titles[0];
 }
 
 async function fetchTrackList(msg) {
@@ -123,15 +143,20 @@ async function fetchTrackList(msg) {
   if (typeof videoId !== 'string' || !/^[A-Za-z0-9_-]{11}$/.test(videoId)) return { ok: false, error: 'Invalid video id.' };
   try {
     const info = await fetchWatchPage(videoId);
-    const client = resolveClient(info, msg.client, videoId);
-    const init = await postPanel(client, videoId, { panelId: 'PAmodern_transcript_view', params: YST.encodePanelParams(videoId) });
-    if (!init.ok) return { ok: false, error: init.error };
-    const languages = YST.parseTranscriptLanguages(init.json);
+    let languages = [];
+    // The player's captionTracks list is complete and reliable; get_panel's
+    // transcript language menu is A/B-tested and often missing. Keep it only
+    // as a fallback/extra source when the player exposes no tracks.
+    if (!info.tracks.length) {
+      const client = resolveClient(info, msg.client, videoId);
+      const init = await postPanel(client, videoId, { panelId: 'PAmodern_transcript_view', params: YST.encodePanelParams(videoId) });
+      if (init.ok) languages = YST.parseTranscriptLanguages(init.json);
+    }
     return {
       ok: true,
       title: info.title || '',
       sourceLang: info.sourceLang || '',
-      tracks: languages.map((l) => l.title),
+      tracks: availableTrackTitles(info, languages),
       autoTitle: autoTrackTitle(info, languages)
     };
   } catch (e) {
@@ -139,20 +164,64 @@ async function fetchTrackList(msg) {
   }
 }
 
+function validateTimedtextUrl(raw) {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'https:' || !/(^|\.)youtube\.com$/i.test(u.hostname)) return null;
+    if (u.pathname !== '/api/timedtext' || !u.searchParams.get('pot')) return null;
+    // Never ask timedtext for an auto-translated stream; we want the actual track.
+    u.searchParams.delete('tlang');
+    u.searchParams.set('fmt', 'json3');
+    return u.toString();
+  } catch {
+    return null;
+  }
+}
+
+async function fetchCapturedCaptions(msg) {
+  const url = validateTimedtextUrl(msg.capturedUrl);
+  if (!url) return { ok: false, error: 'YouTube gave an invalid caption URL.' };
+  const res = await fetch(url, {
+    credentials: 'omit',
+    headers: { 'Accept-Language': 'en-US,en;q=0.9' }
+  });
+  const text = await res.text();
+  if (!res.ok) return { ok: false, error: `YouTube caption request failed (HTTP ${res.status}).` };
+  if (!text) {
+    return { ok: false, error: 'YouTube returned an empty caption response. Start the video (or close any ad) and try again.' };
+  }
+  const segments = YST.parseJson3Captions(text);
+  if (!segments.length) return { ok: false, error: 'No transcript found for that caption track.' };
+  const meta = msg.capturedMeta && typeof msg.capturedMeta === 'object' ? msg.capturedMeta : {};
+  const track = msg.capturedTrack && typeof msg.capturedTrack === 'object' ? msg.capturedTrack : {};
+  return {
+    ok: true,
+    title: typeof meta.title === 'string' ? meta.title : '',
+    sourceLang: (track.languageCode || (typeof meta.sourceLang === 'string' ? meta.sourceLang : '')) || '',
+    sourceTitle: track.title || (typeof msg.source === 'string' ? msg.source : ''),
+    tracks: Array.isArray(meta.tracks) ? meta.tracks : [],
+    autoTitle: typeof meta.autoTitle === 'string' ? meta.autoTitle : '',
+    segments
+  };
+}
+
 async function fetchCaptions(msg) {
   const videoId = msg.videoId;
   if (typeof videoId !== 'string' || !/^[A-Za-z0-9_-]{11}$/.test(videoId)) return { ok: false, error: 'Invalid video id.' };
   const source = typeof msg.source === 'string' && msg.source ? msg.source : 'auto';
   try {
+    if (msg.capturedUrl) return await fetchCapturedCaptions(msg);
     const info = await fetchWatchPage(videoId);
     const client = resolveClient(info, msg.client, videoId);
     const init = await postPanel(client, videoId, { panelId: 'PAmodern_transcript_view', params: YST.encodePanelParams(videoId) });
     if (!init.ok) return { ok: false, error: init.error };
     const languages = YST.parseTranscriptLanguages(init.json);
     const autoTitle = autoTrackTitle(info, languages);
-    const trackTitles = languages.map((l) => l.title);
-    const fetchByTitle = async (title) => {
-      const lang = languages.find((l) => l.title === title);
+    const trackTitles = availableTrackTitles(info, languages);
+    const menuByTitle = new Map(languages.map((l) => [l.title, l]));
+    const playerByTitle = new Map((info.tracks || []).map((t) => [t.title, t]));
+    const fetchByMenu = async (title) => {
+      const lang = menuByTitle.get(title);
       if (!lang) return null;
       const r = await postPanel(client, videoId, { continuation: lang.continuation });
       if (!r.ok) return null;
@@ -160,41 +229,102 @@ async function fetchCaptions(msg) {
       return segs.length ? segs : null;
     };
 
-    let segments = null;
-    let chosenTitle = '';
+    const resolveTrack = async (title) => {
+      if (!title) return null;
+      if (menuByTitle.has(title)) {
+        const segs = await fetchByMenu(title);
+        if (segs) return { segments: segs, chosenTitle: title, track: playerByTitle.get(title) || null };
+      }
+      const track = playerByTitle.get(title) || null;
+      if (track) {
+        if (title === info.defaultTrackTitle) {
+          const segs = YST.parsePanelSegments(init.json);
+          if (segs.length) return { segments: segs, chosenTitle: title, track };
+        }
+        return { needsPlayer: true, track };
+      }
+      return null;
+    };
+
     if (source === 'auto') {
-      if (autoTitle) {
-        segments = await fetchByTitle(autoTitle);
-        if (segments) chosenTitle = autoTitle;
+      const targetTitle = autoTitle || info.defaultTrackTitle || '';
+      let resolved = targetTitle ? await resolveTrack(targetTitle) : null;
+      if (resolved && resolved.needsPlayer) {
+        return {
+          ok: false,
+          code: 'player',
+          error: 'This caption track needs to be read from the YouTube player.',
+          title: info.title || '',
+          sourceLang: info.sourceLang || '',
+          tracks: trackTitles,
+          autoTitle,
+          track: {
+            title: resolved.track.title,
+            languageCode: resolved.track.languageCode || '',
+            kind: resolved.track.kind || '',
+            vssId: resolved.track.vssId || ''
+          }
+        };
       }
-      if (!segments) {
-        segments = YST.parsePanelSegments(init.json);
-        chosenTitle = autoTitle || info.defaultTrackTitle || '';
+      if (!resolved) {
+        const segs = YST.parsePanelSegments(init.json);
+        if (segs.length) {
+          resolved = {
+            segments: segs,
+            chosenTitle: targetTitle || info.defaultTrackTitle || '',
+            track: playerByTitle.get(targetTitle) || null
+          };
+        }
       }
-    } else {
-      if (languages.some((l) => l.title === source)) {
-        segments = await fetchByTitle(source);
-        if (segments) chosenTitle = source;
+      if (!resolved || !resolved.segments || !resolved.segments.length) {
+        return { ok: false, error: 'No transcript found for this video (captions may be disabled).' };
       }
-      if (!segments && (!languages.length || source === info.defaultTrackTitle || source === autoTitle)) {
-        segments = YST.parsePanelSegments(init.json);
-        chosenTitle = source;
-      }
-      if (!segments || !segments.length) {
-        return { ok: false, error: `Source track "${source}" isn't available for this video. Pick another source subtitle track.` };
-      }
+      const chosenTitle = resolved.chosenTitle || targetTitle;
+      const chosenTrack = resolved.track || playerByTitle.get(chosenTitle) || null;
+      return {
+        ok: true,
+        title: info.title || '',
+        sourceLang: (chosenTrack && chosenTrack.languageCode) || info.sourceLang || '',
+        sourceTitle: chosenTitle,
+        tracks: trackTitles,
+        autoTitle,
+        segments: resolved.segments
+      };
     }
-    if (!segments || !segments.length) {
-      return { ok: false, error: 'No transcript found for this video (captions may be disabled).' };
+
+    if (!trackTitles.includes(source) && !playerByTitle.has(source) && !menuByTitle.has(source)) {
+      return { ok: false, error: `Source track "${source}" isn't available for this video. Pick another source subtitle track.` };
     }
+    const resolved = await resolveTrack(source);
+    if (!resolved) {
+      return { ok: false, error: `Source track "${source}" isn't available for this video. Pick another source subtitle track.` };
+    }
+    if (resolved.needsPlayer) {
+      return {
+        ok: false,
+        code: 'player',
+        error: 'This caption track needs to be read from the YouTube player.',
+        title: info.title || '',
+        sourceLang: info.sourceLang || '',
+        tracks: trackTitles,
+        autoTitle,
+        track: {
+          title: resolved.track.title,
+          languageCode: resolved.track.languageCode || '',
+          kind: resolved.track.kind || '',
+          vssId: resolved.track.vssId || ''
+        }
+      };
+    }
+    const chosenTrack = resolved.track || playerByTitle.get(source) || null;
     return {
       ok: true,
       title: info.title || '',
-      sourceLang: info.sourceLang || '',
-      sourceTitle: chosenTitle,
+      sourceLang: (chosenTrack && chosenTrack.languageCode) || info.sourceLang || '',
+      sourceTitle: resolved.chosenTitle || source,
       tracks: trackTitles,
       autoTitle,
-      segments
+      segments: resolved.segments
     };
   } catch (e) {
     return { ok: false, error: String((e && e.message) || e) };

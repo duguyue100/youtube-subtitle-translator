@@ -16,7 +16,7 @@ No build step, no dependencies.
 2. Click the **文A Translate** button at the bottom-right and paste your OpenCode API key into the panel.
    The key, model, target language, and subtitle size are saved in `chrome.storage.local`, so you only enter them once. They are restored on page loads, new tabs, and browser restarts. The panel shows "Saved in this browser · ends in …" once the key is stored. The key is sent only to `opencode.ai`.
 3. Pick **English** or **简体中文**, optionally change the model (default `deepseek-v4.1-flash`), and adjust **Subtitle size** (80%–250%; default 130%).
-4. Pick **Source subtitles** (per video). **Auto** uses the video's original language and prefers manual/creator-uploaded captions over auto-generated captions when both exist. The list also shows the tracks YouTube exposes in its transcript panel (for example `English` vs `English (auto-generated)`). Each source track has its own transcript/translation cache.
+4. Pick **Source subtitles** (per video). **Auto** uses the video's original language and prefers manual/creator-uploaded captions over auto-generated captions when both exist. The list shows every caption track the video's player exposes (for example `English (manual)` vs `English (auto-generated)`, or each auto-generated language). Each source track has its own transcript/translation cache.
 5. Click **Translate subtitles**. The panel shows a live stage checklist with streamed progress:
    - **Fetch transcript from YouTube**
    - **Translate subtitles** — shows `model thinking…` and `writing 37/391 lines` as the response streams in (plus `chunk 1/2` on long videos)
@@ -29,10 +29,10 @@ No build step, no dependencies.
 ## How it works
 
 - `content.js` — panel UI, stage checklist, overlay rendering (synced with `video.currentTime`, progressive sentence reveal), local cache restore, source-track selection, orchestration of translate → review calls, revision flow.
-- `page.js` — MAIN-world bridge that reads the page's `ytcfg` client context (with `configInfo`), which makes `get_panel` return the transcript panel's track menu and continuation tokens.
-- `lib.js` — pure helpers: prompt builders, strict JSON array parsing, transcript parsing, track-menu parsing, sentence splitting and timing, chunking, streamed-progress counting, reveal tokens. Also loaded in Node tests.
-- `background.js` — service worker. Fetches the watch page and YouTube's `youtubei/v1/get_panel` transcript endpoint (no PoToken needed; selected track fetched via continuation), then streams chat-completion requests from OpenCode and forwards progress events to the panel.
-- Source tracks: Auto prefers a manual track matching the default language when the transcript panel offers one, otherwise the video's default transcript. Explicit tracks are requested via the language menu's continuation token.
+- `page.js` — MAIN-world bridge that reads the page's `ytcfg` client context, and builds a timedtext request for a chosen player caption track using YouTube's proof-of-origin token (`pot`) captured from the player's own caption request.
+- `lib.js` — pure helpers: prompt builders, strict JSON array parsing, transcript parsing (panel and timedtext JSON3), track-menu parsing, sentence splitting and timing, chunking, streamed-progress counting, reveal tokens. Also loaded in Node tests.
+- `background.js` — service worker. Fetches the watch page (including the player's caption-track list) and YouTube's `youtubei/v1/get_panel` transcript endpoint; non-default player tracks are read from the captured timedtext URL. Then streams chat-completion requests from OpenCode and forwards progress events to the panel.
+- Source tracks: the dropdown comes from the player's caption tracks in the watch page (`English`, `English (auto-generated)`, other languages). Auto prefers a manual track matching the video's original language when present, otherwise the default transcript track. Transcript-panel continuation tokens are still used when YouTube provides them; otherwise non-default tracks are fetched from the player via the captured `pot`.
 - API endpoint: tries `https://opencode.ai/inference/go/openai/v1/chat/completions` first and automatically falls back to `https://opencode.ai/inference/openai/v1/chat/completions` when the key has no Go subscription or the model is pay-as-you-go only. A working base is remembered until the service worker restarts.
 - Cache keys in `chrome.storage.local`: `tr:<videoId>` / `res:<videoId>:<target>` for Auto, and `tr:<videoId>:<track>` / `res:<videoId>:<track>:<target>` for explicit source tracks. `unlimitedStorage` is enabled so the cache is not capped at the default 10 MB.
 
@@ -42,12 +42,12 @@ No build step, no dependencies.
 node --test
 ```
 
-The unit tests cover transcript parsing, track-menu parsing, sentence splitting and cue timing, progressive reveal, get_panel request encoding, prompt construction, model output parsing, streamed progress counting, and chunking.
+The unit tests cover transcript parsing (panel and JSON3), track-menu parsing, sentence splitting and cue timing, progressive reveal, get_panel request encoding, prompt construction, model output parsing, streamed progress counting, and chunking.
 
 ## Known limits
 
-- Captions come from YouTube's undocumented `get_panel` transcript endpoint. If YouTube changes that endpoint, caption fetching breaks until updated. Videos without captions, private, or age-restricted videos may fail.
-- Source track choices come from the transcript panel's language menu (needs the page's YouTube client context via `page.js`). Tracks that exist only in the player (for example some auto-translated caption tracks) are not listed; videos with a single source track show only Auto.
+- The default/Auto transcript comes from YouTube's undocumented `get_panel` transcript endpoint; other source tracks are read from the player's timedtext endpoint (using a token minted in the page). If YouTube changes either endpoint or its token requirements, caption fetching breaks until updated. Videos without captions, private, or age-restricted videos may fail.
+- Source track choices come from the caption tracks in the watch page's player response. If a video is showing a pre-roll ad or the player has not initialized yet, selecting a non-default track may ask you to start the video / close the ad and retry.
 - Sentence timing is estimated from transcript block start times and reading/speech-rate heuristics — there are no word-level timestamps. Sentences are kept whole where possible, and long run-on auto-generated text is split at ~9.5s / ~80–120 characters. The progressive reveal fills the sentence in proportion to its estimated duration. Native YouTube captions are switched off once when the overlay first appears.
 - Caches from versions before sentence-level cues are ignored once (their line mapping differs); translate that video again to rebuild the cache.
 - Live streams are not handled.

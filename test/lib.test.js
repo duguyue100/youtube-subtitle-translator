@@ -187,6 +187,33 @@ test('progressive reveal tokens and prefixes', () => {
   assert.equal(YST.revealPrefix([], 0.5), '');
 });
 
+  const parseJson3 = YST.parseJson3Captions;
+
+test('parseJson3Captions reads timedtext events, strips markers, dedupes and sorts', () => {
+  const body = JSON.stringify({
+    wireMagic: 'pb3',
+    events: [
+      { tStartMs: 1000, segs: [{ utf8: 'Hello' }, { utf8: ' world' }] },
+      { tStartMs: 1700, segs: [{ utf8: '\n' }] },
+      { tStartMs: 1800, segs: [{ utf8: '>> Next' }, { utf8: ' line.' }] },
+      { tStartMs: 1830, segs: [{ utf8: 'Next line.' }] },
+      { tStartMs: 2500, segs: [{ utf8: 'Next line.' }] },
+      { tStartMs: 'bad', segs: [{ utf8: 'skip' }] },
+      { tStartMs: 3000, segs: [{ utf8: '   ' }] },
+      { tStartMs: 500, segs: [{ utf8: 'Earlier' }] }
+    ]
+  });
+  assert.deepEqual(YST.parseJson3Captions(body), [
+    { i: 0, start: 0.5, t: '0:00', text: 'Earlier' },
+    { i: 1, start: 1, t: '0:01', text: 'Hello world' },
+    { i: 2, start: 1.8, t: '0:01', text: 'Next line.' },
+    { i: 3, start: 2.5, t: '0:02', text: 'Next line.' }
+  ]);
+  assert.deepEqual(YST.parseJson3Captions('not json'), []);
+  assert.deepEqual(YST.parseJson3Captions('{}'), []);
+  assert.equal(parseJson3, YST.parseJson3Captions);
+});
+
 test('extractWatchInfo reads client config, title and original caption language', () => {
   const player = {
     playabilityStatus: { status: 'OK' },

@@ -183,6 +183,39 @@
     });
   }
 
+  let capSeq = 0;
+  // Ask page.js (MAIN world) to make the YouTube player load a specific caption
+  // track and return its timedtext URL (with YouTube's proof-of-origin token).
+  function captureCaptionFromPage(track) {
+    return new Promise((resolve, reject) => {
+      const id = `cap_${Date.now()}_${++capSeq}`;
+      let done = false;
+      const finish = (err, url) => {
+        if (done) return;
+        done = true;
+        window.removeEventListener('message', onMsg);
+        clearTimeout(timer);
+        if (err) reject(new Error(err));
+        else resolve(url);
+      };
+      const onMsg = (e) => {
+        if (e.source !== window || !e.data || e.data.type !== 'yst:caption-url' || e.data.id !== id) return;
+        if (e.data.ok && e.data.url) finish(null, e.data.url);
+        else finish(e.data.error || 'Could not read that caption track from the YouTube player.');
+      };
+      const timer = setTimeout(
+        () => finish('Timed out waiting for YouTube to load that caption track. Start the video or close any ad and try again.'),
+        14000
+      );
+      window.addEventListener('message', onMsg);
+      try {
+        window.postMessage({ type: 'yst:capture-caption', id, track }, location.origin);
+      } catch (e) {
+        finish(String((e && e.message) || e));
+      }
+    });
+  }
+
   function trackLabel(title, allTitles) {
     if (allTitles.includes(`${title} (auto-generated)`)) return `${title} (manual)`;
     return title;
@@ -552,8 +585,28 @@
     if (transcripts.has(memT)) return transcripts.get(memT);
     const client = await getPageClient();
     if (token !== runToken) throw new Error('cancelled');
-    const res = await sendWithKeepAlive({ type: 'yst:captions', videoId, source: sourceId, client });
+    let res = await sendWithKeepAlive({ type: 'yst:captions', videoId, source: sourceId, client });
     if (token !== runToken) throw new Error('cancelled');
+    if (!res.ok && res.code === 'player' && res.track) {
+      updateStage('transcript', { state: 'active', detail: 'reading selected caption track from the player…' });
+      const capturedUrl = await captureCaptionFromPage(res.track);
+      if (token !== runToken) throw new Error('cancelled');
+      res = await sendWithKeepAlive({
+        type: 'yst:captions',
+        videoId,
+        source: sourceId,
+        client,
+        capturedUrl,
+        capturedTrack: res.track,
+        capturedMeta: {
+          title: res.title || '',
+          sourceLang: res.sourceLang || '',
+          tracks: Array.isArray(res.tracks) ? res.tracks : [],
+          autoTitle: res.autoTitle || ''
+        }
+      });
+      if (token !== runToken) throw new Error('cancelled');
+    }
     if (!res.ok) throw new Error(res.error || 'Could not fetch transcript.');
     const cues = buildSentenceCues(res.segments, res.sourceLang);
     const tr = {

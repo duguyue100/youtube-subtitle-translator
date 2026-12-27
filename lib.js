@@ -128,6 +128,36 @@
     return found.map((s, i) => ({ i, start: s.start, t: formatTime(s.start), text: s.text }));
   }
 
+  // Parse YouTube's timedtext JSON3 (used when a specific caption track is read
+  // from the player). Consecutive events are caption lines, including line-wrap
+  // fragments and rolling newline markers; sentence cues merge them later.
+  function parseJson3Captions(text) {
+    let json;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      return [];
+    }
+    const events = Array.isArray(json && json.events) ? json.events : [];
+    const raw = [];
+    for (const ev of events) {
+      if (!ev || typeof ev !== 'object') continue;
+      const startMs = Number(ev.tStartMs);
+      if (!Number.isFinite(startMs) || startMs < 0) continue;
+      const segs = Array.isArray(ev.segs) ? ev.segs : [];
+      let line = segs.map((s) => (s && typeof s.utf8 === 'string' ? s.utf8 : '')).join('');
+      line = line.replace(/\s+/g, ' ').trim();
+      line = line.replace(/^(?:>>\s*)+/, '').trim();
+      if (!line) continue;
+      const start = startMs / 1000;
+      const prev = raw[raw.length - 1];
+      if (prev && prev.text === line && Math.abs(prev.start - start) < 0.25) continue;
+      raw.push({ start, text: line });
+    }
+    raw.sort((a, b) => a.start - b.start);
+    return raw.map((s, i) => ({ i, start: s.start, t: formatTime(s.start), text: s.text }));
+  }
+
   function extractWatchInfo(html) {
     const pick = (re) => {
       const m = html.match(re);
@@ -578,6 +608,7 @@
     encodePanelParams,
     buildPanelRequestBody,
     parsePanelSegments,
+    parseJson3Captions,
     parseTranscriptLanguages,
     extractWatchInfo,
     languageName,
