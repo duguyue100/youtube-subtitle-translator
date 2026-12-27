@@ -19,6 +19,7 @@
 
   const DEFAULT_MODEL = 'deepseek-v4.1-flash';
   const CUE_VERSION = 2;
+  const LAYOUT_DEFAULTS = { size: 130, left: 16, right: 16, bottom: 11 };
   const MODEL_HINTS = [
     'deepseek-v4.1-flash',
     'hy4-flash',
@@ -107,7 +108,8 @@
 
   const OVERLAY_CSS = `
     :host { position: absolute; left: 0; right: 0; bottom: 11%; z-index: 60; pointer-events: none; }
-    #yst-wrap { display: flex; justify-content: flex-start; padding: 0 12%; box-sizing: border-box;
+    #yst-wrap { display: flex; justify-content: flex-start; box-sizing: border-box;
+      padding: 0 var(--yst-right, 16%) 0 var(--yst-left, 16%);
       font-family: "YouTube Noto", Roboto, Arial, sans-serif; }
     #yst-overlay { max-width: 100%; text-align: left; color: #fff; font-size: calc(clamp(16px, 1.9vw, 30px) * var(--yst-scale, 1.3));
       line-height: 1.32; font-weight: 600; white-space: pre-wrap; background: rgba(8,8,8,.62);
@@ -303,8 +305,20 @@
           </select>
         </label>
         <label>
-          <span class="yst-label-row"><span>Subtitle size</span><span id="yst-size-val">130%</span></span>
-          <input id="yst-size" type="range" min="80" max="250" step="10" value="130">
+          <span class="yst-label-row"><span>Subtitle size</span><span id="yst-size-val">${LAYOUT_DEFAULTS.size}%</span></span>
+          <input id="yst-size" type="range" min="80" max="250" step="10" value="${LAYOUT_DEFAULTS.size}">
+        </label>
+        <label>
+          <span class="yst-label-row"><span>Left margin</span><span id="yst-left-val">${LAYOUT_DEFAULTS.left}%</span></span>
+          <input id="yst-left" type="range" min="0" max="45" step="1" value="${LAYOUT_DEFAULTS.left}">
+        </label>
+        <label>
+          <span class="yst-label-row"><span>Right margin</span><span id="yst-right-val">${LAYOUT_DEFAULTS.right}%</span></span>
+          <input id="yst-right" type="range" min="0" max="45" step="1" value="${LAYOUT_DEFAULTS.right}">
+        </label>
+        <label>
+          <span class="yst-label-row"><span>Bottom position</span><span id="yst-bottom-val">${LAYOUT_DEFAULTS.bottom}%</span></span>
+          <input id="yst-bottom" type="range" min="2" max="40" step="1" value="${LAYOUT_DEFAULTS.bottom}">
         </label>
         <div id="yst-info" class="yst-muted"></div>
         <button id="yst-translate" class="yst-btn yst-primary">Translate subtitles</button>
@@ -507,10 +521,26 @@
     restoreCached(videoId, sourceId, target);
   }
 
-  function applyOverlayScale() {
-    const size = Number($('yst-size').value) || 130;
+  function readRange(id, fallback) {
+    const value = Number($(id).value);
+    return Number.isFinite(value) ? value : fallback;
+  }
+
+  function applyOverlayConfig() {
+    const size = readRange('yst-size', LAYOUT_DEFAULTS.size);
+    const left = readRange('yst-left', LAYOUT_DEFAULTS.left);
+    const right = readRange('yst-right', LAYOUT_DEFAULTS.right);
+    const bottom = readRange('yst-bottom', LAYOUT_DEFAULTS.bottom);
     $('yst-size-val').textContent = `${size}%`;
-    if (overlayHost) overlayHost.style.setProperty('--yst-scale', String(size / 100));
+    $('yst-left-val').textContent = `${left}%`;
+    $('yst-right-val').textContent = `${right}%`;
+    $('yst-bottom-val').textContent = `${bottom}%`;
+    if (overlayHost) {
+      overlayHost.style.setProperty('--yst-scale', String(size / 100));
+      overlayHost.style.setProperty('--yst-left', `${left}%`);
+      overlayHost.style.setProperty('--yst-right', `${right}%`);
+      overlayHost.style.bottom = `${bottom}%`;
+    }
   }
 
   function updateKeyNote() {
@@ -525,7 +555,10 @@
       apiKey: $('yst-key').value.trim(),
       model: $('yst-model').value.trim() || DEFAULT_MODEL,
       target: $('yst-target').value,
-      size: Number($('yst-size').value) || 130
+      size: readRange('yst-size', LAYOUT_DEFAULTS.size),
+      left: readRange('yst-left', LAYOUT_DEFAULTS.left),
+      right: readRange('yst-right', LAYOUT_DEFAULTS.right),
+      bottom: readRange('yst-bottom', LAYOUT_DEFAULTS.bottom)
     };
   }
 
@@ -913,7 +946,7 @@
       overlayTextEl = root.getElementById('yst-overlay-text');
     }
     if (overlayHost.parentNode !== player) player.appendChild(overlayHost);
-    applyOverlayScale();
+    applyOverlayConfig();
     return overlayHost;
   }
 
@@ -1051,10 +1084,12 @@
       updateKeyNote();
     });
     $('yst-model').addEventListener('change', persistSettings);
-    $('yst-size').addEventListener('input', () => {
-      persistSettings();
-      applyOverlayScale();
-    });
+    for (const id of ['yst-size', 'yst-left', 'yst-right', 'yst-bottom']) {
+      $(id).addEventListener('input', () => {
+        persistSettings();
+        applyOverlayConfig();
+      });
+    }
     $('yst-target').addEventListener('change', () => {
       persistSettings();
       lastCueKey = '';
@@ -1096,17 +1131,24 @@
     ensurePanel();
     let saved = {};
     try {
-      saved = await chrome.storage.local.get(['apiKey', 'model', 'target', 'size']);
+      saved = await chrome.storage.local.get(['apiKey', 'model', 'target', 'size', 'left', 'right', 'bottom']);
     } catch {
     }
     $('yst-key').value = saved.apiKey || '';
     const wantModel = saved.model || DEFAULT_MODEL;
     $('yst-model').value = MODEL_HINTS.includes(wantModel) ? wantModel : DEFAULT_MODEL;
     if (saved.target && TARGETS[saved.target]) $('yst-target').value = saved.target;
-    if (Number.isFinite(Number(saved.size)) && saved.size >= 80 && saved.size <= 250) {
-      $('yst-size').value = String(saved.size);
+    const ranges = [
+      ['yst-size', 'size', 80, 250],
+      ['yst-left', 'left', 0, 45],
+      ['yst-right', 'right', 0, 45],
+      ['yst-bottom', 'bottom', 2, 40]
+    ];
+    for (const [id, key, min, max] of ranges) {
+      const n = Number(saved[key]);
+      if (saved[key] !== undefined && Number.isFinite(n) && n >= min && n <= max) $(id).value = String(n);
     }
-    applyOverlayScale();
+    applyOverlayConfig();
     chrome.runtime.onMessage.addListener(onProgressMessage);
     chrome.storage.onChanged.addListener(onStorageChanged);
     window.addEventListener('yt-navigate-finish', onNavigate);
